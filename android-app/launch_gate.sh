@@ -47,7 +47,7 @@ echo "live URL (tunnel_url.txt): $(cat ~/workspace/android-app/tunnel_url.txt | 
 
 # 1. badging: manifest parses, version 2, launcher activity present
 B=$("$BT/aapt" dump badging "$APK" 2>/dev/null)
-echo "$B" | grep -q "versionCode='9'" && ok "versionCode 9 (1.0.8 smooth/scroll)" || bad "versionCode is 9"
+echo "$B" | grep -q "versionCode='10'" && ok "versionCode 10 (1.0.9 direct OpenRouter)" || bad "versionCode is 10"
 echo "$B" | grep -q "launchable-activity: name='com.museclaw.app.MainActivity'" && ok "launcher activity = MainActivity" || bad "launcher activity present"
 echo "$B" | grep -q "sdkVersion:'26'" && ok "minSdk 26" || bad "minSdk 26"
 
