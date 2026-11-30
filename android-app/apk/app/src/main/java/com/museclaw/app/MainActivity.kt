@@ -1,0 +1,1131 @@
+package com.museclaw.app
+
+import android.Manifest
+import android.app.DownloadManager
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.DownloadListener
+import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.URLUtil
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import org.json.JSONObject
+
+/**
+ * Launch-crash hardening (root fix, 2026-11-29):
+ * The 1.0.0 build crashed instantly on launch (UI never appeared) on the
+ * user's Galaxy A56. No logcat was available, so every startup step that
+ * could throw is now isolated: the UI is shown FIRST, each init step runs
+ * in its own try/catch, permissions are requested lazily (never in
+ * onCreate), the first page load is deferred until after the first frame,
+ * and the token-injecting interceptor catches Throwable (a RuntimeException
+ * on the WebView thread kills the process just like a main-thread one).
+ * The three androidx.startup initializers (EmojiCompat / ProcessLifecycle /
+ * ProfileInstaller) were also removed from the manifest: the app never uses
+ * them, and they ran before any UI with no guard. Net rule: a failed load
+ * or a broken step shows the retry screen — it NEVER crashes the launch.
+ *
+ * Serveo fixes (1.0.2): the interceptor sends Serveo's DOCUMENTED
+ * bypass header (`serveo-skip-browser-warning: true`) and forwards the
+ * browser headers normally — verified live: full browser headers + the
+ * header return the real UI (55 KB), the same headers without it return
+ * the 2.8 KB warning page. (An earlier build stripped the browser
+ * headers instead; the documented header replaces that workaround, and
+ * forwarding the headers normally avoids looking like a bot.) A JS
+ * auto-submit in onPageFinished is the fallback if the warning ever
+ * renders, and transient main-frame failures (serveo 502 windows)
+ * auto-retry for up to 5 minutes before the manual retry screen appears.
+ * Redirects are followed manually (same host only, max 5 hops) so the
+ * Bearer token never leaks to another host, cookies round-trip through
+ * CookieManager, and a dead renderer is handled (onRenderProcessGone)
+ * instead of killing the whole app. On every launch the app also
+ * verifies the server through the tunnel (healthz) and shows the live
+ * state in the status strip before loading the page.
+ *
+ * v1.0.6 (Nemotron second-opinion fixes): the token seed is gated
+ * on the dashboard marker (V1); bridgeUrl/bridgeHost are one atomic
+ * snapshot (V2); the pointer fetch pins redirects to GitHub hosts
+ * (V3) and sends Cache-Control: no-cache (V8); the serveo
+ * auto-submit budget resets on every main-frame navigation (V7);
+ * Set-Cookie values for other domains are never stored (V6);
+ * checkHealthz never follows redirects (V8).
+ */
+class MainActivity : AppCompatActivity() {
+
+    // Nullable on purpose: a missing view must never throw
+    // UninitializedPropertyAccessException during startup.
+    private var webView: WebView? = null
+    private var swipeRefresh: SwipeRefreshLayout? = null
+    // v1.0.8: the WebView page is fixed-height, so SwipeRefreshLayout cannot
+    // tell when the inner chat/view is scrolled — it used to steal every
+    // downward drag in the chat as pull-to-refresh (and reload the page).
+    // The page reports its inner scroll state through this flag (see
+    // reportScrollTop() in ui.html); refresh is allowed only at the top.
+    @Volatile private var webAtTop = true
+    private var errorView: LinearLayout? = null
+    private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
+    private var cameraPhotoUri: Uri? = null
+    private var pageLoadFailed = false
+    private var mainFrameError = false
+    private var autoRetryCount = 0
+    private var serveoAutoSubmits = 0
+    private var errorTitle: TextView? = null
+    private var errorSubtitle: TextView? = null
+    private var autoRetryRunnable: Runnable? = null
+    // Launch-time server health check (v1.0.2): live server status strip.
+    private var serverStatus: TextView? = null
+    private var healthCheckThread: Thread? = null
+    private var serverHealthy = false
+    private var pageLoaded = false
+    // Runtime bridge address (v1.0.5): resolved from the public GitHub
+    // pointer at launch, never baked — the serveo tunnel URL rotates
+    // every ~12 min. v1.0.6 (V2): the address is ONE @Volatile
+    // snapshot (BridgeInfo) — the old bridgeUrl/bridgeHost pair could
+    // be read mid-update (one new, one stale). Readers use the
+    // bridgeUrl/bridgeHost getters below, which read the same snapshot;
+    // the only writer is setBridgeInfo(), which persists to
+    // SharedPreferences BEFORE the volatile write.
+    private data class BridgeInfo(val url: String, val host: String)
+    @Volatile private var bridgeInfo: BridgeInfo? = null
+    private val bridgeUrl: String? get() = bridgeInfo?.url
+    private val bridgeHost: String? get() = bridgeInfo?.host
+    private val pointerUrl: String get() = BuildConfig.POINTER_URL
+
+    private companion object {
+        private const val MAX_AUTO_RETRIES = 60        // 60 x 5s = up to 5 min
+        private const val AUTO_RETRY_DELAY_MS = 5000L
+        private const val MAX_SERVEO_SUBMITS = 3
+        private const val MAX_HTML_BYTES = 8 * 1024 * 1024  // 8 MiB HTML cap
+        private const val HEALTH_UNCONDITIONAL_AFTER = 4    // ~20 s of failed health checks
+    }
+
+    private val fileChooserLauncher: ActivityResultLauncher<Intent> =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val callback = fileChooserCallback ?: return@registerForActivityResult
+            fileChooserCallback = null
+            val results: Array<Uri>? = when {
+                // A cancelled chooser returns null — NEVER the (possibly
+                // empty) camera file URI, or a cancel uploads an empty file.
+                result.resultCode != RESULT_OK -> null
+                result.data?.data != null -> arrayOf(result.data!!.data!!)
+                result.data?.clipData != null -> {
+                    val clip = result.data!!.clipData!!
+                    Array(clip.itemCount) { i -> clip.getItemAt(i).uri }
+                }
+                // RESULT_OK with no picked URI means a successful camera
+                // capture: only then return the camera file.
+                else -> cameraPhotoUri?.let { arrayOf(it) }
+            }
+            try { callback.onReceiveValue(results) } catch (_: Throwable) { }
+            cameraPhotoUri = null
+        }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        // Step 0: splash is optional — it must never be able to kill launch.
+        try { installSplashScreen() } catch (_: Throwable) { }
+        super.onCreate(savedInstanceState)
+
+        // Step 1: UI FIRST. If even layout inflation fails, fall back to a
+        // programmatically built error screen so the app still OPENS.
+        try {
+            setContentView(R.layout.activity_main)
+        } catch (_: Throwable) {
+            // The fallback itself can fail the same way (e.g. a theme
+            // problem): guard it too, and give up cleanly instead of
+            // crashing on launch.
+            try {
+                setContentView(buildFallbackView())
+            } catch (_: Throwable) {
+                try { finish() } catch (_: Throwable) { }
+                return
+            }
+            return
+        }
+
+        try {
+            swipeRefresh = findViewById<View>(R.id.swipe_refresh) as? SwipeRefreshLayout
+            webView = findViewById<View>(R.id.webview) as? WebView
+            errorView = findViewById<View>(R.id.error_view) as? LinearLayout
+            errorTitle = findViewById<View>(R.id.error_title) as? TextView
+            errorSubtitle = findViewById<View>(R.id.error_subtitle) as? TextView
+            serverStatus = findViewById<View>(R.id.server_status) as? TextView
+        } catch (_: Throwable) { }
+        val retryButton: Button? = try { findViewById<View>(R.id.retry_button) as? Button } catch (_: Throwable) { null }
+
+        try {
+            swipeRefresh?.let { sr ->
+                ViewCompat.setOnApplyWindowInsetsListener(sr) { v, insets ->
+                    val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+                    // Include the keyboard (IME): without it the keyboard
+                    // covers web input in edge-to-edge mode.
+                    val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+                    v.setPadding(0, bars.top, 0, maxOf(bars.bottom, ime.bottom))
+                    insets
+                }
+            }
+        } catch (_: Throwable) { }
+
+        retryButton?.setOnClickListener {
+            val wv = webView
+            if (wv == null) {
+                recreate()
+                return@setOnClickListener
+            }
+            cancelAutoRetry(resetCount = true)
+            errorView?.visibility = View.GONE
+            wv.visibility = View.VISIBLE
+            pageLoadFailed = false
+            serverHealthy = false
+            pageLoaded = false
+            // Explicit user retry: drop the RAM cache so a stale cached
+            // interstitial can never be served again for this URL.
+            try { wv.clearCache(false) } catch (_: Throwable) { }
+            startServerHealthCheck(null)
+        }
+
+        try {
+            swipeRefresh?.setColorSchemeColors(Color.parseColor("#008069"))
+            swipeRefresh?.setOnRefreshListener { try { webView?.reload() } catch (_: Throwable) { } }
+            // v1.0.8: only allow the pull-to-refresh gesture when the page's
+            // inner scroller is at the very top; otherwise the drag belongs
+            // to the chat/view scroll. Default (no bridge report yet) is
+            // "at top", so refresh still works on a fresh page.
+            swipeRefresh?.setOnChildScrollUpCallback { _, _ ->
+                !webAtTop || (webView?.canScrollVertically(-1) == true)
+            }
+        } catch (_: Throwable) { }
+
+        try {
+            WindowCompat.setDecorFitsSystemWindows(window, false)
+            window.statusBarColor = Color.parseColor("#008069")
+            window.navigationBarColor = Color.parseColor("#111B21")
+        } catch (_: Throwable) { }
+
+        // Step 2: WebView setup. If the WebView itself is broken on this
+        // device, show the retry screen instead of crashing.
+        val wv = webView
+        if (wv == null) {
+            showError()
+            return
+        }
+        try {
+            setupWebView(wv)
+        } catch (e: Throwable) {
+            showError()
+            return
+        }
+
+        // Step 3: launch-time server health check. The phone app CANNOT
+        // start the server (it runs on the cloud VM; the watchdogs restart
+        // it server-side) — so on every launch the app VERIFIES the server
+        // is up through the tunnel (healthz) and shows the live state in
+        // the status strip, and only then loads the page. If the server is
+        // down it retries for up to 5 minutes, then shows the manual retry
+        // screen. The check runs on a background thread and can never crash
+        // the app or leave it blank: any failure degrades to loading the
+        // page anyway (its own auto-retry / retry screen takes over).
+        startServerHealthCheck(savedInstanceState)
+    }
+
+    private fun setServerStatus(text: String, colorHex: String) {
+        try {
+            runOnUiThread {
+                try {
+                    serverStatus?.text = text
+                    serverStatus?.setTextColor(Color.parseColor(colorHex))
+                } catch (_: Throwable) { }
+            }
+        } catch (_: Throwable) { }
+    }
+
+    /**
+     * Resolve the bridge address from the public GitHub pointer.
+     * NEVER sends the bridge token (the pointer host is public GitHub).
+     * Returns the resolved URL, or the last-known cached URL, or null.
+     * Background threads only — never call on the UI thread.
+     */
+    /**
+     * Single writer for the runtime bridge address (v1.0.6, V2).
+     * SharedPreferences is persisted BEFORE the volatile write, so a
+     * reader can never observe a URL that is not already the cached
+     * one. Clearing sets the snapshot to null; the cached URL stays
+     * in preferences for the next launch's fallback, as before.
+     */
+    private fun setBridgeInfo(url: String?, host: String?) {
+        if (url != null && host != null) {
+            getSharedPreferences("museclaw", MODE_PRIVATE)
+                .edit().putString("last_bridge_url", url).apply()
+            bridgeInfo = BridgeInfo(url, host)
+        } else {
+            bridgeInfo = null
+        }
+    }
+
+    /**
+     * Fetch the pointer file, following redirects MANUALLY and only to
+     * GitHub hosts (v1.0.6, V3): raw.githubusercontent.com serves the
+     * file directly most of the time but can 302 to a CDN host; an
+     * automatic redirect would silently follow anywhere. No token is
+     * sent (the pointer is public). Cache-Control: no-cache (v1.0.6,
+     * V8) — the ?t= stamp already busts caches; this is belt and
+     * braces against a stale pointer after a rotation. Returns the
+     * body on 200, else null.
+     */
+    private fun fetchPointerText(): String? {
+        var current = pointerUrl + "?t=" + System.currentTimeMillis()
+        var hops = 0
+        while (hops <= 5) {
+            var conn: HttpURLConnection? = null
+            try {
+                val url = URL(current)
+                if (!"https".equals(url.protocol, ignoreCase = true)) return null
+                val host = url.host.lowercase()
+                if (host != "raw.githubusercontent.com" && !host.endsWith(".githubusercontent.com")) return null
+                conn = url.openConnection() as HttpURLConnection
+                conn.requestMethod = "GET"
+                conn.instanceFollowRedirects = false
+                conn.setRequestProperty("Cache-Control", "no-cache")
+                conn.connectTimeout = 10_000
+                conn.readTimeout = 10_000
+                conn.connect()
+                val code = conn.responseCode
+                if (code in 300..399) {
+                    val loc = conn.getHeaderField("Location")
+                    try { conn.disconnect() } catch (_: Throwable) { }
+                    conn = null
+                    if (loc.isNullOrEmpty()) return null
+                    val next = try { URL(URL(current), loc).toString() } catch (_: Throwable) { null }
+                    if (next.isNullOrEmpty()) return null
+                    current = next
+                    hops++
+                    continue
+                }
+                if (code != 200) return null
+                return conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            } catch (_: Throwable) {
+                return null
+            } finally {
+                try { conn?.disconnect() } catch (_: Throwable) { }
+            }
+        }
+        return null
+    }
+
+    private fun resolveBridgeUrl(): String? {
+        val prefs = getSharedPreferences("museclaw", MODE_PRIVATE)
+        val cached = prefs.getString("last_bridge_url", null)
+        repeat(3) { attempt ->
+            try {
+                val body = fetchPointerText()
+                if (body != null) {
+                    val url = org.json.JSONObject(body).optString("url", "").trim().trimEnd('/')
+                    if (url.startsWith("https://") && url.length > 10) {
+                        val host = try { java.net.URL(url).host } catch (_: Throwable) { null }
+                        if (host != null) {
+                            setBridgeInfo(url, host)
+                            return url
+                        }
+                    }
+                }
+            } catch (_: Throwable) { /* fall through to retry / cache */ }
+            if (attempt < 2) { try { Thread.sleep(1000) } catch (_: Throwable) { } }
+        }
+        // Pointer unreachable: fall back to the last-known URL.
+        if (!cached.isNullOrBlank()) {
+            val fallback = cached.trim().trimEnd('/')
+            val host = try { java.net.URL(fallback).host } catch (_: Throwable) { null }
+            if (host != null) {
+                setBridgeInfo(fallback, host)
+                return fallback
+            }
+        }
+        setBridgeInfo(null, null)
+        return null
+    }
+
+    private fun checkHealthz(): Boolean {
+        val u = bridgeUrl ?: return false
+        return try {
+            val conn = java.net.URL("$u/healthz")
+                .openConnection() as java.net.HttpURLConnection
+            try {
+                conn.requestMethod = "GET"
+                // v1.0.6 (V8): never follow redirects here — a 3xx is
+                // unhealthy, not a detour to follow (a redirect to a
+                // 200 elsewhere would fake a healthy server). 3xx
+                // already fails the `== 200` check below; the flag
+                // stops the follow itself.
+                conn.instanceFollowRedirects = false
+                conn.connectTimeout = 5000
+                conn.readTimeout = 5000
+                conn.connect()
+                conn.responseCode == 200
+            } finally {
+                try { conn.disconnect() } catch (_: Throwable) { }
+            }
+        } catch (_: Throwable) { false }
+    }
+
+    private fun startServerHealthCheck(saved: Bundle?) {
+        try {
+            if (healthCheckThread?.isAlive == true) return
+            setServerStatus("جارٍ الاتصال بالسيرفر…", "#8696A0")
+            val t = Thread({
+                try {
+                    // Resolve the (rotating) tunnel URL first: every later
+                    // step in this thread uses bridgeUrl / bridgeHost.
+                    resolveBridgeUrl()
+                    var attempts = 0
+                    while (attempts < MAX_AUTO_RETRIES && !serverHealthy) {
+                        attempts++
+                        if (checkHealthz()) {
+                            serverHealthy = true
+                            runOnUiThread {
+                                try {
+                                    setServerStatus("متصل بالسيرفر", "#00A884")
+                                    loadFirstPage(saved)
+                                } catch (_: Throwable) { showError() }
+                            }
+                            return@Thread
+                        }
+                        setServerStatus("السيرفر مش شغال — جارٍ إعادة المحاولة", "#FFB020")
+                        // After ~20 s of failed health checks, load the page
+                        // anyway: a momentarily down health endpoint must
+                        // not delay the UI — the page's own auto-retry takes
+                        // over from there, and the status strip keeps
+                        // updating through the page lifecycle.
+                        if (attempts >= HEALTH_UNCONDITIONAL_AFTER) {
+                            runOnUiThread {
+                                try { loadFirstPage(saved) } catch (_: Throwable) { showError() }
+                            }
+                            return@Thread
+                        }
+                        try { Thread.sleep(AUTO_RETRY_DELAY_MS) } catch (_: InterruptedException) { return@Thread }
+                    }
+                    if (!serverHealthy) {
+                        runOnUiThread { showError() }
+                    }
+                } catch (_: Throwable) {
+                    // The health check itself must never leave the app blank:
+                    // fall back to loading the page; its own error handling
+                    // (auto-retry / retry screen) takes over from there.
+                    if (!isFinishing && !isDestroyed) {
+                        runOnUiThread {
+                            try { loadFirstPage(saved) } catch (_: Throwable) { showError() }
+                        }
+                    }
+                }
+            }, "server-health")
+            healthCheckThread = t
+            t.start()
+        } catch (_: Throwable) {
+            // If even starting the check fails, load the page directly.
+            try { loadFirstPage(saved) } catch (_: Throwable) { showError() }
+        }
+    }
+
+    private fun loadFirstPage(saved: Bundle?) {
+        try {
+            if (pageLoaded) return
+            pageLoaded = true
+            val wv = webView ?: run { showError(); return }
+            // Deferred until after the first frame is drawn so the interface
+            // is visible even if the load hangs or fails.
+            wv.post {
+                try {
+                    if (saved == null) {
+                        val u = bridgeUrl ?: run { showError(); return@post }
+                        wv.loadUrl(u)
+                    } else {
+                        // restoreState returns null on failure (it does not
+                        // throw) — a null means a blank page unless we load.
+                        val restored = try { wv.restoreState(saved) } catch (_: Throwable) { null }
+                        if (restored == null) {
+                            val u = bridgeUrl ?: run { showError(); return@post }
+                            wv.loadUrl(u)
+                        } else {
+                            // A restored state can point at a tunnel URL
+                            // that has since rotated away: if its host is
+                            // not the current bridge host, load fresh.
+                            val restoredHost = try { wv.url?.let { java.net.URL(it).host } } catch (_: Throwable) { null }
+                            if (restoredHost != null && bridgeHost != null &&
+                                bridgeHost?.equals(restoredHost, ignoreCase = true) != true) {
+                                val u = bridgeUrl ?: run { showError(); return@post }
+                                wv.loadUrl(u)
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {
+                    showError()
+                }
+            }
+        } catch (_: Throwable) { showError() }
+    }
+
+    private fun setupWebView(wv: WebView) {
+        val settings: WebSettings = wv.settings
+        settings.javaScriptEnabled = true
+        settings.domStorageEnabled = true
+        // Remotely served dashboard: no local file/content access is needed.
+        // The file chooser still works — it returns content URIs.
+        settings.databaseEnabled = false
+        settings.allowFileAccess = false
+        settings.allowContentAccess = false
+        settings.mediaPlaybackRequiresUserGesture = false
+        settings.loadsImagesAutomatically = true
+        settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+        settings.cacheMode = WebSettings.LOAD_DEFAULT
+        settings.setSupportZoom(false)
+        // v1.0.8: JS bridge for the pull-to-refresh guard (ui.html
+        // reportScrollTop()). One boolean, no data leaves the page.
+        try {
+            wv.addJavascriptInterface(object : Any() {
+                @JavascriptInterface
+                fun setAtTop(atTop: Boolean) { webAtTop = atTop }
+            }, "MuseClawScroll")
+        } catch (_: Throwable) { }
+        try {
+            CookieManager.getInstance().setAcceptCookie(true)
+            CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false)
+        } catch (_: Throwable) { }
+
+        wv.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                return try {
+                    val u = request?.url ?: return false
+                    // Only the HTTPS bridge host stays inside the WebView;
+                    // anything else opens in the system browser. The token
+                    // is never injected into an external page.
+                    if ("https".equals(u.scheme, ignoreCase = true) &&
+                        bridgeHost?.equals(u.host, ignoreCase = true) == true) {
+                        false
+                    } else {
+                        try { startActivity(Intent(Intent.ACTION_VIEW, u)) } catch (_: Throwable) { }
+                        true
+                    }
+                } catch (_: Throwable) { false }
+            }
+
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                // The renderer died (crash / OOM-kill): without this override
+                // Android kills the WHOLE app — the most likely remaining
+                // instant-close source on a device with no logcat. Destroy
+                // the dead view, drop the reference, show the retry screen.
+                // The retry button recreates the activity (webView is null).
+                cancelAutoRetry()
+                try { view?.stopLoading() } catch (_: Throwable) { }
+                try { (view?.parent as? ViewGroup)?.removeView(view) } catch (_: Throwable) { }
+                try { view?.destroy() } catch (_: Throwable) { }
+                webView = null
+                pageLoadFailed = true
+                showError()
+                return true
+            }
+
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): WebResourceResponse? {
+                val req = request ?: return null
+                val url = req.url
+                // Primary auth path: inject Bearer token ONLY on HTTPS
+                // requests to the bridge host (case-insensitive). Anything
+                // else falls through to a normal, unauthenticated load.
+                if (!"https".equals(url.scheme, ignoreCase = true)) return null
+                if (bridgeHost?.equals(url.host, ignoreCase = true) != true) return null
+                if (req.method != "GET") return null // POST/PUT handled natively; UI JS adds the header from seeded localStorage
+                return try {
+                    fetchWithAuth(url.toString(), req.requestHeaders)
+                } catch (_: Throwable) {
+                    // ANY failure here (not just IOException) must degrade to
+                    // a normal load / error screen — a RuntimeException on
+                    // the WebView thread kills the whole process.
+                    null
+                }
+            }
+
+            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                try { super.onPageStarted(view, url, favicon) } catch (_: Throwable) { }
+                // A new navigation is in flight: any pending retry is stale.
+                cancelAutoRetry()
+                // v1.0.6 (V7): a new main-frame navigation gets a fresh
+                // interstitial auto-submit budget — a rotation mid-session
+                // must not inherit a spent counter from the old URL.
+                serveoAutoSubmits = 0
+                // Clear the per-load error flags so a later success resets
+                // the retry budget.
+                mainFrameError = false
+                pageLoadFailed = false
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                try {
+                    super.onPageFinished(view, url)
+                    swipeRefresh?.isRefreshing = false
+                    // Serveo interstitial fallback (only while serveo is the
+                    // tunnel — delete once on Cloudflare): the documented
+                    // header in fetchWithAuth should prevent the warning
+                    // from appearing at all. Detection is case-insensitive
+                    // and matches the real page text ("Browser Warning -
+                    // Continue to Site"). The counter resets on "no" so a
+                    // fresh URL rotation gets a fresh budget, and it is
+                    // incremented BEFORE the JS runs so concurrent callbacks
+                    // cannot overspend it. Click the submit control first
+                    // (a plain form.submit() omits the button's name/value).
+                    try {
+                        if (serveoAutoSubmits < MAX_SERVEO_SUBMITS) {
+                            serveoAutoSubmits++
+                            view?.evaluateJavascript(
+                                "(function(){try{" +
+                                "var t=((document.title||'')+' '+(document.body?document.body.innerText:'')).toLowerCase();" +
+                                "if(t.indexOf('serveo')<0 && t.indexOf('browser warning')<0 && t.indexOf('continue to site')<0) return 'no';" +
+                                "var b=document.querySelector('button[type=submit],input[type=submit],button');" +
+                                "if(b){b.click();return 'submitted';}" +
+                                "var f=document.querySelector('form');" +
+                                "if(f){f.submit();return 'submitted';} return 'noform';" +
+                                "}catch(e){return 'err';}})()",
+                                ValueCallback<String> { r ->
+                                    try { if (r?.contains("no") == true) serveoAutoSubmits = 0 } catch (_: Throwable) { }
+                                }
+                            )
+                        }
+                    } catch (_: Throwable) { }
+                    if (!mainFrameError && !pageLoadFailed) {
+                        cancelAutoRetry(resetCount = true)
+                        setServerStatus("متصل بالسيرفر", "#00A884")
+                        errorView?.visibility = View.GONE
+                        webView?.visibility = View.VISIBLE
+                    }
+                } catch (_: Throwable) { }
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?
+            ) {
+                try { super.onReceivedError(view, request, error) } catch (_: Throwable) { }
+                if (request?.isForMainFrame == true) {
+                    mainFrameError = true
+                    scheduleAutoRetry()
+                }
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                errorResponse: WebResourceResponse?
+            ) {
+                try { super.onReceivedHttpError(view, request, errorResponse) } catch (_: Throwable) { }
+                if (request?.isForMainFrame == true) {
+                    val code = errorResponse?.statusCode ?: 200
+                    mainFrameError = true
+                    // 5xx (serveo 502 windows) is transient: auto-retry.
+                    // 4xx is not transient: show the error screen at once.
+                    if (code >= 500) scheduleAutoRetry() else showError()
+                }
+            }
+        }
+
+        wv.webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(
+                webView: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>?,
+                fileChooserParams: FileChooserParams?
+            ): Boolean {
+                // The picker (ACTION_GET_CONTENT) needs NO permissions — it
+                // returns content URIs. Only the camera capture needs
+                // CAMERA, and only the camera option depends on it. The
+                // picker is NEVER blocked on permissions (the old flow
+                // forced the user to press attach twice), and broad media
+                // permissions are never requested.
+                fileChooserCallback?.onReceiveValue(null)
+                fileChooserCallback = filePathCallback
+                return try {
+                    val cameraGranted = try {
+                        ContextCompat.checkSelfPermission(
+                            this@MainActivity, Manifest.permission.CAMERA
+                        ) == PackageManager.PERMISSION_GRANTED
+                    } catch (_: Throwable) { false }
+                    val contentIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "*/*"
+                        putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*", "audio/*"))
+                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    }
+                    val chooser = Intent(Intent.ACTION_CHOOSER).apply {
+                        putExtra(Intent.EXTRA_INTENT, contentIntent)
+                        putExtra(Intent.EXTRA_TITLE, "اختر ملفًا أو التقط صورة")
+                        if (cameraGranted) {
+                            val cameraIntent = Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE)
+                            val photoFile = createImageFile()
+                            cameraPhotoUri = FileProvider.getUriForFile(
+                                this@MainActivity,
+                                "${applicationContext.packageName}.fileprovider",
+                                photoFile
+                            )
+                            cameraIntent.putExtra(
+                                android.provider.MediaStore.EXTRA_OUTPUT,
+                                cameraPhotoUri
+                            )
+                            cameraIntent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                            putExtra(Intent.EXTRA_INITIAL_INTENTS, arrayOf(cameraIntent))
+                        }
+                    }
+                    if (!cameraGranted) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "لالتقاط صورة: اسمح بالكاميرا من إعدادات التطبيق",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    fileChooserLauncher.launch(chooser)
+                    true
+                } catch (e: Exception) {
+                    fileChooserCallback = null
+                    cameraPhotoUri = null
+                    Toast.makeText(
+                        this@MainActivity,
+                        "تعذّر فتح اختيار الملفات",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    false
+                }
+            }
+        }
+
+        wv.setDownloadListener(DownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+            try {
+                val uri = Uri.parse(url)
+                // The Bearer token goes ONLY to HTTPS downloads on the
+                // bridge host. Anything else opens externally, with no
+                // token attached — an external download must never receive
+                // the private bridge token.
+                if (!"https".equals(uri.scheme, ignoreCase = true) ||
+                    bridgeHost?.equals(uri.host, ignoreCase = true) != true) {
+                    try { startActivity(Intent(Intent.ACTION_VIEW, uri)) } catch (_: Throwable) {
+                        Toast.makeText(this, "تعذّر فتح الرابط", Toast.LENGTH_SHORT).show()
+                    }
+                    return@DownloadListener
+                }
+                val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                val request = DownloadManager.Request(Uri.parse(url)).apply {
+                    addRequestHeader("Authorization", "Bearer ${BuildConfig.BRIDGE_TOKEN}")
+                    addRequestHeader("User-Agent", userAgent)
+                    setTitle(fileName)
+                    setDescription("Muse-Claw")
+                    setMimeType(mimeType)
+                    setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                    setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+                    allowScanningByMediaScanner()
+                }
+                val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                dm.enqueue(request)
+                Toast.makeText(this, "بدأ التنزيل: $fileName", Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                Toast.makeText(this, "تعذّر تنزيل الملف", Toast.LENGTH_SHORT).show()
+            }
+        })
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                try {
+                    val w = webView
+                    if (w != null && w.canGoBack()) w.goBack() else finish()
+                } catch (_: Throwable) {
+                    try { finish() } catch (_: Throwable) { }
+                }
+            }
+        })
+    }
+
+    /**
+     * Fetch a bridge GET request with the Bearer token injected, and seed
+     * localStorage with the same token so the web UI's own fetch/XHR calls
+     * (POST uploads, API calls) carry it too — the login gate never appears.
+     * The token value itself is never logged.
+     *
+     * Behavior (rewritten per the Claude review, verified live):
+     * - Sends Serveo's DOCUMENTED bypass header
+     *   (`serveo-skip-browser-warning: true`) — verified live 2026-11-29:
+     *   full browser headers + this header return the real UI (55 KB),
+     *   the same headers without it return the 2.8 KB warning page. The
+     *   browser headers are forwarded normally (no stripping): stripping
+     *   them while forwarding a Chrome User-Agent looks like a bot.
+     * - Redirects are followed MANUALLY, same-host only, max 5 hops:
+     *   automatic redirects would re-send the Bearer token to whatever
+     *   host the server redirects to, and the WebView would never learn
+     *   the final URL. An unfollowable redirect degrades to a 502
+     *   response (the auto-retry then takes over) — never a 3xx
+     *   WebResourceResponse, whose constructor throws.
+     * - Cookies round-trip through CookieManager (the "Continue" bypass
+     *   cookie is kept, and the WebView stores Set-Cookie responses).
+     * - Only HTML is buffered (for the seed injection); everything else
+     *   streams, so large files / media / Range requests work.
+     * - Hop-by-hop / framing headers are dropped (a stale Content-Length
+     *   after seed injection truncates the HTML). The real upstream
+     *   reason phrase is used, not a hard-coded "OK".
+     */
+    private fun fetchWithAuth(urlString: String, headers: Map<String, String>): WebResourceResponse {
+        var current = urlString
+        var hops = 0
+        while (true) {
+            var conn: HttpURLConnection? = null
+            try {
+                val url = URL(current)
+                if (!"https".equals(url.protocol, ignoreCase = true) ||
+                    bridgeHost?.equals(url.host, ignoreCase = true) != true) {
+                    return plainResponse(502, "Upstream response")
+                }
+                conn = url.openConnection() as HttpURLConnection
+                conn.requestMethod = "GET"
+                conn.instanceFollowRedirects = false
+                conn.connectTimeout = 30_000
+                conn.readTimeout = 60_000
+                conn.setRequestProperty("serveo-skip-browser-warning", "true")
+                try {
+                    val cookie = CookieManager.getInstance().getCookie(current)
+                    if (!cookie.isNullOrEmpty()) conn.setRequestProperty("Cookie", cookie)
+                } catch (_: Throwable) { }
+                for ((k, v) in headers) {
+                    if (k.equals("Authorization", ignoreCase = true)) continue
+                    if (k.equals("Cookie", ignoreCase = true)) continue
+                    conn.setRequestProperty(k, v)
+                }
+                conn.setRequestProperty("Authorization", "Bearer ${BuildConfig.BRIDGE_TOKEN}")
+                conn.connect()
+                val status = conn.responseCode
+                val reason = conn.responseMessage?.takeIf { it.isNotBlank() } ?: "Upstream response"
+                try {
+                    conn.headerFields?.forEach { (k, vs) ->
+                        if (k != null && k.equals("Set-Cookie", ignoreCase = true)) {
+                            vs?.forEach { sc ->
+                                // v1.0.6 (V6): only store cookies for our
+                                // own host — a Set-Cookie naming another
+                                // Domain must never be round-tripped into
+                                // the WebView. (The bridge sends no
+                                // cookies today and serveo's bypass cookie
+                                // is host-scoped, so this changes nothing
+                                // in practice; it closes the hole.)
+                                try { if (cookieDomainIsOurs(sc)) CookieManager.getInstance().setCookie(current, sc) } catch (_: Throwable) { }
+                            }
+                        }
+                    }
+                    try { CookieManager.getInstance().flush() } catch (_: Throwable) { }
+                } catch (_: Throwable) { }
+                if (status in 300..399) {
+                    val loc = conn.getHeaderField("Location")
+                    try { conn.disconnect() } catch (_: Throwable) { }
+                    conn = null
+                    if (loc.isNullOrEmpty() || hops >= 5) return plainResponse(502, "Upstream response")
+                    val next = try { URL(URL(current), loc).toString() } catch (_: Throwable) { null }
+                    if (next.isNullOrEmpty()) return plainResponse(502, "Upstream response")
+                    val nextUrl = try { URL(next) } catch (_: Throwable) { null }
+                    if (nextUrl == null || !"https".equals(nextUrl.protocol, ignoreCase = true) ||
+                        bridgeHost?.equals(nextUrl.host, ignoreCase = true) != true) {
+                        return plainResponse(502, "Upstream response")
+                    }
+                    current = next
+                    hops++
+                    continue
+                }
+                val contentType = conn.contentType ?: "text/html"
+                val mime = contentType.substringBefore(";").trim().ifEmpty { "text/html" }
+                val encoding = contentType.substringAfter("charset=", "").substringBefore(";").trim()
+                    .ifEmpty { "UTF-8" }
+                val responseHeaders = mutableMapOf<String, String>()
+                conn.headerFields?.forEach { (k, vs) ->
+                    if (k == null || vs.isNullOrEmpty()) return@forEach
+                    when (k.lowercase()) {
+                        "content-length", "content-encoding", "transfer-encoding",
+                        "connection", "keep-alive", "upgrade", "proxy-connection",
+                        "te", "trailer" -> return@forEach
+                    }
+                    responseHeaders[k] = vs.first()
+                }
+                if (mime == "text/html" && status in 200..299) {
+                    // Bound the body: an unbounded readBytes() on a huge or
+                    // malicious response can OOM the WebView network thread.
+                    // Over the cap it throws and degrades to a 502 (retry).
+                    val bytes = readBounded(conn.inputStream, MAX_HTML_BYTES)
+                    try { conn.disconnect() } catch (_: Throwable) { }
+                    val html = try { String(bytes, Charsets.UTF_8) } catch (_: Throwable) { "" }
+                    // v1.0.6 (V1): seed the token ONLY into the real
+                    // dashboard shell. Before this, EVERY 2xx HTML page
+                    // from the bridge host got seeded — including
+                    // serveo's warning interstitial or an error page
+                    // rendered with 200, which would hand the token to
+                    // a page that is not ours. The dashboard is
+                    // identified by its own product name plus the token
+                    // key its JS already uses (both verified live in
+                    // the served shell; the interstitial has neither).
+                    // Anything else is served UNSEEDED — the page still
+                    // loads; its JS simply cannot auth, instead of
+                    // receiving the token. Deliberately NOT moved to
+                    // onPageFinished: dashboard JS can fire API calls
+                    // before onPageFinished runs (auth race).
+                    val isDashboard = html.contains("Muse-Claw") && html.contains("claw_token")
+                    val body = if (!isDashboard) {
+                        html
+                    } else {
+                        val seed = "<script>try{localStorage.setItem('claw_token',${JSONObject.quote(BuildConfig.BRIDGE_TOKEN)});}catch(e){}</script>"
+                        when {
+                            html.contains("<head>", ignoreCase = true) ->
+                                html.replaceFirst("<head>", "<head>$seed", ignoreCase = true)
+                            html.contains("<body>", ignoreCase = true) ->
+                                html.replaceFirst("<body>", "<body>$seed", ignoreCase = true)
+                            else -> seed + html
+                        }
+                    }
+                    return WebResourceResponse(
+                        mime, encoding, status, reason, responseHeaders,
+                        ByteArrayInputStream(body.toByteArray(Charsets.UTF_8))
+                    )
+                }
+                // Non-HTML (or an error page): STREAM, never buffer. The
+                // connection stays open until the WebView closes the stream.
+                val stream = try { if (status in 200..299) conn.inputStream else conn.errorStream } catch (_: Throwable) { null }
+                return WebResourceResponse(
+                    mime, encoding, status, reason, responseHeaders,
+                    stream ?: ByteArrayInputStream(ByteArray(0))
+                )
+            } catch (_: Throwable) {
+                try { conn?.disconnect() } catch (_: Throwable) { }
+                // Any failure degrades to a 502 response (the auto-retry
+                // takes over) — never null, which would trigger an
+                // unauthenticated browser load and the warning page.
+                return plainResponse(502, "Upstream response")
+            }
+        }
+    }
+
+    /**
+     * v1.0.6 (V6): true when a Set-Cookie value belongs to our bridge
+     * host — no Domain attribute (host-only cookie), the exact host,
+     * or a parent domain of the host. Anything else is a foreign
+     * cookie and must not be stored.
+     */
+    private fun cookieDomainIsOurs(setCookie: String): Boolean {
+        val host = bridgeHost ?: return false
+        val domain = setCookie.split(";")
+            .firstOrNull { it.trim().startsWith("Domain=", ignoreCase = true) }
+            ?.substringAfter("=", "")?.trim()?.trimStart('.')
+            ?: return true
+        if (domain.isEmpty()) return true
+        val d = domain.lowercase()
+        val h = host.lowercase()
+        return h == d || h.endsWith(".$d")
+    }
+
+    @Throws(IOException::class)
+    private fun readBounded(stream: InputStream?, maxBytes: Int): ByteArray {
+        val s = stream ?: return ByteArray(0)
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val n = s.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > maxBytes) throw IOException("Response too large")
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    private fun plainResponse(status: Int, reason: String): WebResourceResponse {
+        return WebResourceResponse(
+            "text/plain", "UTF-8", status, reason, emptyMap(),
+            ByteArrayInputStream(ByteArray(0))
+        )
+    }
+
+    /**
+     * Cancel any pending auto-retry. There is ever only ONE pending retry:
+     * a recovered page must never be reloaded by a stale Runnable, and
+     * failures must not stack Runnables. Called on a successful load, on a
+     * new navigation, at the start of showError(), and from the manual
+     * retry button.
+     */
+    private fun cancelAutoRetry(resetCount: Boolean = false) {
+        try {
+            autoRetryRunnable?.let { webView?.removeCallbacks(it) }
+        } catch (_: Throwable) { }
+        autoRetryRunnable = null
+        if (resetCount) autoRetryCount = 0
+    }
+
+    /**
+     * Bounded auto-retry for transient main-frame failures (serveo's edge
+     * drops the forwarding with 502 windows lasting minutes). Retries the
+     * load every 5s for up to 5 minutes while showing a "connecting…"
+     * state; after the budget is exhausted the manual retry screen
+     * appears. Never loops forever. The retry uses loadUrl (never
+     * reload): after a failed first load there may be no good entry to
+     * reload, and with a rotating URL the page URL can be stale.
+     */
+    private fun scheduleAutoRetry() {
+        if (autoRetryCount >= MAX_AUTO_RETRIES) {
+            showError()
+            return
+        }
+        // Single pending retry only: a second failure while one is already
+        // scheduled must not stack another Runnable.
+        if (autoRetryRunnable != null) return
+        autoRetryCount++
+        try {
+            pageLoadFailed = true
+            runOnUiThread {
+                try {
+                    errorTitle?.text = "جارٍ الاتصال بالسيرفر…"
+                    errorSubtitle?.text = "انقطع الاتصال مؤقتًا — تتم إعادة المحاولة تلقائيًا…"
+                    setServerStatus("السيرفر مش شغال — جارٍ إعادة المحاولة", "#FFB020")
+                    swipeRefresh?.isRefreshing = false
+                    webView?.visibility = View.GONE
+                    errorView?.visibility = View.VISIBLE
+                } catch (_: Throwable) { }
+            }
+            val r = Runnable {
+                autoRetryRunnable = null
+                if (isFinishing || isDestroyed) return@Runnable
+                val wv = webView
+                if (wv == null) { showError(); return@Runnable }
+                // Re-resolve the pointer on a background thread (a rotation
+                // mid-retry must be picked up); network never runs on the
+                // UI thread. The load itself goes back to the UI thread.
+                Thread({
+                    try { resolveBridgeUrl() } catch (_: Throwable) { }
+                    runOnUiThread {
+                        try {
+                            val u = bridgeUrl
+                            if (u == null) { showError(); return@runOnUiThread }
+                            wv.loadUrl(u)
+                        } catch (_: Throwable) { showError() }
+                    }
+                }, "pointer-resolve-retry").start()
+            }
+            autoRetryRunnable = r
+            if (webView?.postDelayed(r, AUTO_RETRY_DELAY_MS) != true) {
+                autoRetryRunnable = null
+                showError()
+            }
+        } catch (_: Throwable) { showError() }
+    }
+
+    private fun showError() {
+        cancelAutoRetry()
+        pageLoadFailed = true
+        try {
+            runOnUiThread {
+                try {
+                    errorTitle?.text = "تعذّر الاتصال بالسيرفر"
+                    errorSubtitle?.text = "تحقق من اتصال الإنترنت ثم حاول مرة أخرى."
+                    swipeRefresh?.isRefreshing = false
+                    webView?.visibility = View.GONE
+                    errorView?.visibility = View.VISIBLE
+                } catch (_: Throwable) { }
+            }
+        } catch (_: Throwable) { }
+    }
+
+    /** Last-resort screen if even layout inflation fails: the app still opens. */
+    private fun buildFallbackView(): View {
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(48, 48, 48, 48)
+            setBackgroundColor(Color.parseColor("#111B21"))
+        }
+        val title = TextView(this).apply {
+            text = "تعذّر فتح الواجهة"
+            setTextColor(Color.WHITE)
+            textSize = 20f
+            gravity = Gravity.CENTER
+        }
+        val retry = Button(this).apply {
+            text = "إعادة المحاولة"
+            setTextColor(Color.WHITE)
+            setOnClickListener { try { recreate() } catch (_: Throwable) { } }
+        }
+        layout.addView(title)
+        layout.addView(retry)
+        return layout
+    }
+
+    @Throws(IOException::class)
+    private fun createImageFile(): File {
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val dir = getExternalFilesDir(Environment.DIRECTORY_PICTURES)
+            ?: throw IOException("Pictures directory unavailable")
+        return File.createTempFile("claw_${stamp}_", ".jpg", dir)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        try { webView?.saveState(outState) } catch (_: Throwable) { }
+    }
+
+    override fun onDestroy() {
+        cancelAutoRetry()
+        try { healthCheckThread?.interrupt() } catch (_: Throwable) { }
+        healthCheckThread = null
+        try {
+            fileChooserCallback?.onReceiveValue(null)
+        } catch (_: Throwable) { }
+        fileChooserCallback = null
+        try {
+            webView?.let { wv ->
+                try { wv.stopLoading() } catch (_: Throwable) { }
+                try { (wv.parent as? ViewGroup)?.removeView(wv) } catch (_: Throwable) { }
+                // destroy() clears the clients internally; the setters
+                // reject null in Kotlin, so they are not nulled here.
+                try { wv.destroy() } catch (_: Throwable) { }
+            }
+        } catch (_: Throwable) { }
+        webView = null
+        super.onDestroy()
+    }
+}
