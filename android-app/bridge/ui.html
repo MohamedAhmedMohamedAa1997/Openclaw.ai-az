@@ -1,0 +1,1563 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#008069">
+<title>Muse-Claw</title>
+<style>
+/* ============ Design tokens (WhatsApp-current palette, light + dark) ============ */
+:root{
+  --bg:#efeae2; --bg2:#f0f2f5; --panel:#ffffff; --panel2:#f6f6f6;
+  --header:#008069; --header-deep:#075e54; --accent:#00a884; --accent-soft:#e7f8f3;
+  --outgoing:#d9fdd3; --incoming:#ffffff;
+  --text:#111b21; --text2:#3b4a54; --muted:#667781; --border:#e9edef; --border2:#d1d7db;
+  --gold:#b7791f; --gold-bg:#fef3c7; --red:#d92d20; --red-bg:#fee4e2;
+  --green:#25d366; --shadow:0 1px 2px rgba(11,20,26,.13),0 2px 8px rgba(11,20,26,.06);
+  --shadow-lg:0 8px 28px rgba(11,20,26,.22);
+  --r-lg:16px; --r-md:12px; --r-sm:8px;
+  --font:"Segoe UI",Roboto,"Noto Sans Arabic","Noto Naskh Arabic",Tahoma,Arial,sans-serif;
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --bg:#0b141a; --bg2:#0b141a; --panel:#111b21; --panel2:#1f2c34;
+    --header:#1f2c34; --header-deep:#1f2c34; --accent:#00a884; --accent-soft:#0b3b32;
+    --outgoing:#005c4b; --incoming:#202c33;
+    --text:#e9edef; --text2:#aebac1; --muted:#8696a0; --border:#222d34; --border2:#374045;
+    --gold:#f0b429; --gold-bg:#3a2f0b; --red:#f15c6d; --red-bg:#3a1418;
+    --shadow:0 1px 2px rgba(0,0,0,.4),0 2px 8px rgba(0,0,0,.3);
+    --shadow-lg:0 8px 28px rgba(0,0,0,.5);
+  }
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;scroll-behavior:smooth}
+body{
+  font-family:var(--font); background:var(--bg); color:var(--text);
+  font-size:15px; line-height:1.55; -webkit-tap-highlight-color:transparent;
+  overscroll-behavior:none;
+}
+button{font-family:inherit;cursor:pointer;border:0;background:none;color:inherit}
+input,select,textarea{font-family:inherit;font-size:15px;color:var(--text)}
+img,video{max-width:100%}
+a{color:var(--accent)}
+::-webkit-scrollbar{width:6px;height:6px}
+::-webkit-scrollbar-thumb{background:var(--border2);border-radius:3px}
+
+/* ============ App shell ============ */
+.app{max-width:760px;height:100dvh;margin:0 auto;display:flex;flex-direction:column;background:var(--bg);position:relative}
+header.appbar{
+  background:var(--header); color:#fff; padding:10px 14px 0; flex:none;
+  box-shadow:var(--shadow); z-index:20;
+}
+.appbar-row{display:flex;align-items:center;gap:12px}
+.avatar{
+  width:44px;height:44px;border-radius:50%;flex:none;display:flex;align-items:center;justify-content:center;
+  background:#fff;color:var(--header-deep);font-size:24px;box-shadow:inset 0 0 0 2px rgba(255,255,255,.35);
+  overflow:hidden;
+}
+.avatar img{width:100%;height:100%;object-fit:cover}
+.appbar-titles{flex:1;min-width:0}
+.appbar-titles h1{font-size:18px;font-weight:700;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.appbar-titles p{font-size:12.5px;opacity:.92;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.appbar-titles p .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#25d366;margin-inline-end:5px;vertical-align:1px}
+.appbar-titles p .dot.off{background:#f15c6d}
+.icon-btn{
+  width:40px;height:40px;border-radius:50%;display:flex;align-items:center;justify-content:center;color:#fff;flex:none;
+}
+.icon-btn:active{background:rgba(255,255,255,.15)}
+.icon-btn svg{width:22px;height:22px}
+/* usage bar */
+.usage{padding:10px 2px 12px}
+.usage-top{display:flex;justify-content:space-between;align-items:baseline;font-size:12.5px;gap:8px}
+.usage-top b{font-size:13px}
+.usage-top .reset{opacity:.85;white-space:nowrap}
+.usage-track{height:6px;border-radius:3px;background:rgba(255,255,255,.28);margin-top:6px;overflow:hidden}
+.usage-fill{height:100%;border-radius:3px;background:#25d366;transition:width .5s ease}
+.usage-fill.warn{background:#f0b429}
+.usage-fill.out{background:#f15c6d}
+.usage-note{font-size:12px;opacity:.9;margin-top:5px}
+
+main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative}
+.view{flex:1;overflow-y:auto;display:none;flex-direction:column;scroll-behavior:smooth}
+.view.active{display:flex}
+
+/* ============ Chat ============ */
+#messages{flex:1;overflow-y:auto;padding:14px 12px 8px;display:flex;flex-direction:column;gap:6px;scroll-behavior:smooth;
+  background:var(--bg);
+  background-image:radial-gradient(rgba(0,0,0,.045) 1px,transparent 1px);background-size:18px 18px;
+}
+.day-sep{align-self:center;background:var(--panel);color:var(--muted);font-size:12px;padding:4px 12px;border-radius:8px;box-shadow:var(--shadow);margin:6px 0}
+.msg{max-width:82%;padding:7px 10px 5px;border-radius:14px;box-shadow:var(--shadow);position:relative;word-break:break-word;content-visibility:auto;contain-intrinsic-size:auto 64px}
+.msg.new{animation:pop .18s ease}
+@keyframes pop{from{opacity:0;transform:translateY(4px) scale(.98)}to{opacity:1;transform:none}}
+.msg.out{align-self:flex-start;background:var(--outgoing);border-start-start-radius:4px}
+.msg.in{align-self:flex-end;background:var(--incoming);border-start-end-radius:4px}
+.msg .mtext{white-space:pre-wrap}
+.msg .mtime{font-size:11px;color:var(--muted);text-align:end;margin-top:2px;display:flex;justify-content:flex-end;gap:4px;align-items:center}
+.msg .mtime .ticks{color:#53bdeb;font-weight:700;letter-spacing:-2px}
+.msg .model-tag{font-size:11px;color:var(--muted)}
+.msg img.att{border-radius:10px;display:block;margin-bottom:4px}
+.msg video.att,.msg audio.att{width:100%;border-radius:10px;display:block;margin-bottom:4px}
+.file-chip{display:flex;align-items:center;gap:10px;background:rgba(0,0,0,.05);border-radius:10px;padding:9px 10px;margin-bottom:4px}
+.file-chip .fic{width:38px;height:38px;border-radius:50%;background:var(--accent-soft);color:var(--accent);display:flex;align-items:center;justify-content:center;font-size:18px;flex:none}
+.file-chip .fname{font-weight:600;font-size:14px;word-break:break-all}
+.file-chip .fsize{font-size:12px;color:var(--muted)}
+.file-chip .dl{margin-inline-start:auto;color:var(--accent);font-weight:700;font-size:13px;white-space:nowrap}
+.typing{align-self:flex-start;background:var(--incoming);border-radius:14px;padding:10px 14px;box-shadow:var(--shadow);display:flex;gap:5px}
+.typing i{width:7px;height:7px;border-radius:50%;background:var(--muted);animation:tp 1s infinite}
+.typing i:nth-child(2){animation-delay:.15s}.typing i:nth-child(3){animation-delay:.3s}
+@keyframes tp{0%,100%{opacity:.35;transform:translateY(0)}50%{opacity:1;transform:translateY(-3px)}}
+.quota-card{align-self:center;background:var(--gold-bg);color:var(--gold);border-radius:12px;padding:10px 14px;font-size:13.5px;text-align:center;max-width:92%;box-shadow:var(--shadow)}
+/* composer */
+.composer{flex:none;display:flex;align-items:flex-end;gap:8px;padding:8px 10px calc(8px + env(safe-area-inset-bottom));background:var(--bg2)}
+.composer .box{flex:1;background:var(--panel);border-radius:24px;box-shadow:var(--shadow);display:flex;align-items:center;padding:4px 6px 4px 12px;gap:4px}
+.composer textarea{flex:1;border:0;outline:0;background:none;resize:none;max-height:120px;padding:8px 2px;line-height:1.45}
+.composer textarea::placeholder{color:var(--muted)}
+.attach-btn{width:36px;height:36px;border-radius:50%;color:var(--muted);display:flex;align-items:center;justify-content:center;flex:none}
+.attach-btn:active{background:var(--panel2)}
+.attach-btn svg{width:22px;height:22px}
+.send-btn{width:46px;height:46px;border-radius:50%;background:var(--accent);color:#fff;display:flex;align-items:center;justify-content:center;flex:none;box-shadow:var(--shadow);transition:transform .1s}
+.send-btn:active{transform:scale(.94)}
+.send-btn:disabled{opacity:.45}
+.send-btn svg{width:22px;height:22px;transform:scaleX(-1)}
+.upload-prog{flex:none;padding:0 14px 6px;background:var(--bg2);font-size:12.5px;color:var(--muted);display:none}
+.upload-prog .track{height:5px;border-radius:3px;background:var(--border);margin-top:4px;overflow:hidden}
+.upload-prog .fill{height:100%;background:var(--accent);width:0%}
+
+/* ============ Control ============ */
+#view-control{padding:14px 12px calc(14px + env(safe-area-inset-bottom));gap:12px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:var(--r-lg);box-shadow:var(--shadow);padding:14px}
+.card h2{font-size:16px;font-weight:700;margin-bottom:4px;display:flex;align-items:center;gap:8px}
+.card h2 .pill{margin-inline-start:auto}
+.card .sub{font-size:13px;color:var(--muted);margin-bottom:10px}
+.pill{display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:700;padding:3px 9px;border-radius:20px;background:var(--accent-soft);color:var(--accent)}
+.pill.red{background:var(--red-bg);color:var(--red)}
+.pill.gold{background:var(--gold-bg);color:var(--gold)}
+.pill.grey{background:var(--panel2);color:var(--muted)}
+.status-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.status-cell{background:var(--panel2);border-radius:var(--r-md);padding:10px 12px}
+.status-cell .k{font-size:12.5px;color:var(--muted)}
+.status-cell .v{font-size:15px;font-weight:700;display:flex;align-items:center;gap:7px;margin-top:2px}
+.dot{width:9px;height:9px;border-radius:50%;background:#25d366;flex:none}
+.dot.off{background:#f15c6d}.dot.warn{background:#f0b429}
+.kv{display:flex;justify-content:space-between;gap:10px;padding:7px 0;border-bottom:1px solid var(--border);font-size:14px}
+.kv:last-child{border-bottom:0}
+.kv .k{color:var(--muted)}
+.kv .v{font-weight:600;text-align:end}
+.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:7px;
+  padding:10px 16px;border-radius:24px;font-weight:700;font-size:14.5px;
+  background:var(--accent);color:#fff;box-shadow:var(--shadow);transition:transform .1s;
+}
+.btn:active{transform:scale(.97)}
+.btn:disabled{opacity:.5}
+.btn.ghost{background:var(--panel2);color:var(--text);box-shadow:none;border:1px solid var(--border)}
+.btn.danger{background:var(--red)}
+.btn.block{width:100%}
+.btn-row{display:flex;gap:8px;flex-wrap:wrap}
+.btn-row .btn{flex:1;min-width:110px}
+
+/* ============ Settings ============ */
+.or-row{display:flex;gap:8px;align-items:stretch}
+.or-row input{flex:1;min-width:0;padding:12px;border:1px solid var(--border2);border-radius:12px;background:var(--panel);direction:ltr;text-align:left;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:14px}
+.or-row input:focus{outline:2px solid var(--accent);outline-offset:1px}
+.or-row .btn{flex:none;padding:0 18px;font-weight:700}
+.or-actions{display:flex;gap:18px;margin-top:14px}
+.link-btn{color:var(--muted);font-size:13px;font-weight:600;text-decoration:underline;text-underline-offset:3px}
+.link-btn.danger{color:var(--red)}
+.model-row{display:flex;align-items:center;gap:10px;padding:10px 2px;border-bottom:1px solid var(--border)}
+.model-row:last-child{border-bottom:0}
+.model-row .mi{flex:1;min-width:0}
+.model-row .mn{font-weight:600;font-size:14.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.model-row .ms{font-size:12.5px;color:var(--muted)}
+.model-row .use{font-size:12.5px;color:var(--muted);white-space:nowrap}
+.lock{color:var(--muted);font-size:12px;font-weight:700}
+.qr-box{text-align:center}
+.qr-box img{width:min(260px,72vw);height:auto;border-radius:12px;border:1px solid var(--border);background:#fff;padding:8px;margin:6px auto;display:block}
+.qr-box .hint{font-size:13px;color:var(--muted)}
+.logbox{background:#0b141a;color:#d1d7db;border-radius:var(--r-md);padding:10px 12px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.6;max-height:220px;overflow:auto;direction:ltr;text-align:left;white-space:pre-wrap;word-break:break-word;scroll-behavior:smooth}
+.logtabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px}
+.logtabs button{padding:6px 12px;border-radius:16px;background:var(--panel2);font-size:13px;font-weight:600}
+.logtabs button.on{background:var(--accent);color:#fff}
+.muted{color:var(--muted);font-size:13px}
+.mt8{margin-top:8px}.mt12{margin-top:12px}
+
+/* ============ Bottom tabs ============ */
+.tabbar{
+  flex:none;display:flex;background:var(--panel);border-top:1px solid var(--border);
+  padding:4px 0 calc(6px + env(safe-area-inset-bottom));z-index:20;
+}
+.tabbar button{flex:1;display:flex;flex-direction:column;align-items:center;gap:2px;padding:6px 0 2px;color:var(--muted);font-size:12px;font-weight:600}
+.tabbar button svg{width:24px;height:24px}
+.tabbar button.on{color:var(--accent)}
+.tabbar button .badge{min-width:18px;height:18px;border-radius:9px;background:var(--red);color:#fff;font-size:11px;font-weight:700;display:inline-flex;align-items:center;justify-content:center;padding:0 5px}
+
+/* ============ Navigation drawer (menu) ============ */
+.drawer-back{position:absolute;inset:0;background:rgba(11,20,26,.45);opacity:0;pointer-events:none;transition:opacity .25s;z-index:55}
+.drawer-back.show{opacity:1;pointer-events:auto}
+.drawer{position:absolute;top:0;bottom:0;right:0;width:min(320px,85%);background:var(--panel);box-shadow:var(--shadow-lg);z-index:60;transform:translateX(105%);transition:transform .25s ease;display:flex;flex-direction:column}
+.drawer.open{transform:translateX(0)}
+.drawer-head{display:flex;align-items:center;gap:12px;padding:16px;border-bottom:1px solid var(--border)}
+.drawer-head .avatar{width:48px;height:48px;font-size:26px}
+.drawer-head h2{font-size:17px}
+.drawer-head p{font-size:13px;color:var(--muted)}
+.drawer-head .icon-btn{margin-inline-start:auto}
+.drawer-status{padding:12px 16px;border-bottom:1px solid var(--border);display:flex;flex-direction:column;gap:8px}
+.drawer-status .row{display:flex;align-items:center;gap:8px;font-size:14px}
+.drawer-status .row .k{color:var(--muted)}
+.drawer-status .row .v{margin-inline-start:auto;font-weight:600}
+.drawer-nav{padding:8px}
+.drawer-nav button{display:flex;align-items:center;gap:14px;width:100%;padding:13px 12px;border-radius:12px;font-size:15px;font-weight:600;text-align:start}
+.drawer-nav button svg{width:22px;height:22px;color:var(--muted);flex:none}
+.drawer-nav button.on{background:var(--accent-soft);color:var(--accent)}
+.drawer-nav button.on svg{color:var(--accent)}
+.drawer-nav button .chev{margin-inline-start:auto;color:var(--muted);font-weight:400}
+.drawer-foot{margin-top:auto;padding:14px 16px;font-size:12px;color:var(--muted);border-top:1px solid var(--border)}
+
+/* ============ Sheet / gate / toast ============ */
+.sheet-back{position:absolute;inset:0;background:rgba(11,20,26,.45);display:none;z-index:40;align-items:flex-end;justify-content:center}
+.sheet-back.open{display:flex}
+.sheet{background:var(--panel);border-radius:20px 20px 0 0;width:100%;max-width:760px;max-height:78%;display:flex;flex-direction:column;box-shadow:var(--shadow-lg);animation:up .22s ease}
+@keyframes up{from{transform:translateY(30px);opacity:.6}to{transform:none;opacity:1}}
+.sheet header{padding:14px 16px 8px;display:flex;align-items:center}
+.sheet header h3{font-size:17px;flex:1}
+.sheet .sheet-body{overflow-y:auto;padding:4px 16px 20px;scroll-behavior:smooth}
+.gate{position:absolute;inset:0;background:var(--bg);z-index:60;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;gap:12px;text-align:center}
+.gate .logo{font-size:56px}
+.gate h2{font-size:20px}
+.gate p{color:var(--muted);font-size:14px;max-width:340px}
+.gate input{width:100%;max-width:340px;padding:12px 14px;border:1px solid var(--border2);border-radius:12px;background:var(--panel);direction:ltr;text-align:center}
+.toast{
+  position:absolute;bottom:86px;left:50%;transform:translateX(-50%) translateY(8px);
+  background:#111b21;color:#fff;padding:10px 16px;border-radius:24px;font-size:14px;box-shadow:var(--shadow-lg);
+  opacity:0;pointer-events:none;transition:all .2s;z-index:70;max-width:88%;text-align:center;
+}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+.empty{color:var(--muted);text-align:center;padding:28px 16px;font-size:14px}
+@media (min-width:600px){ .msg{max-width:70%} }
+</style>
+</head>
+<body>
+<div class="app" id="app">
+  <header class="appbar">
+    <div class="appbar-row">
+      <button class="icon-btn" id="btn-menu" title="القائمة" aria-label="القائمة">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+      </button>
+      <div class="avatar" id="avatar">🦞</div>
+      <div class="appbar-titles">
+        <h1>Muse-Claw</h1>
+        <p id="presence"><span class="dot"></span><span id="presence-text">متصل بالسيرفر</span></p>
+      </div>
+      <button class="icon-btn" id="btn-model" title="تبديل النموذج" aria-label="تبديل النموذج">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a7 7 0 0 1 7 7c0 2.4-1.2 4.2-2.6 5.6-.9.9-1.4 2-1.4 3.4h-6c0-1.4-.5-2.5-1.4-3.4C6.2 13.2 5 11.4 5 9a7 7 0 0 1 7-7z"/><path d="M9 21h6"/></svg>
+      </button>
+      <button class="icon-btn" id="btn-image" title="اطلب صورة" aria-label="اطلب صورة">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="m21 15-4.5-4.5L6 21"/></svg>
+      </button>
+    </div>
+    <div class="usage">
+      <div class="usage-top">
+        <span id="usage-text"><b>…</b></span>
+        <span class="reset" id="usage-reset"></span>
+      </div>
+      <div class="usage-track"><div class="usage-fill" id="usage-fill" style="width:0%"></div></div>
+      <div class="usage-note" id="usage-note"></div>
+    </div>
+  </header>
+
+  <main>
+    <!-- ================= Chat ================= -->
+    <section class="view active" id="view-chat">
+      <div id="messages"></div>
+      <div class="upload-prog" id="upload-prog"><span id="upload-label"></span><div class="track"><div class="fill" id="upload-fill"></div></div></div>
+      <div class="composer">
+        <div class="box">
+          <textarea id="input" rows="1" placeholder="اكتب رسالة…"></textarea>
+          <button class="attach-btn" id="btn-attach" title="إرفاق" aria-label="إرفاق">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+          </button>
+        </div>
+        <button class="send-btn" id="btn-send" title="إرسال" aria-label="إرسال">
+          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M3.4 20.4 21.5 12 3.4 3.6l-.01 6.53L14 12 3.39 13.87l.01 6.53z"/></svg>
+        </button>
+        <input type="file" id="file-input" hidden>
+      </div>
+    </section>
+
+    <!-- ================= Server ================= -->
+    <section class="view" id="view-control">
+      <div class="card">
+        <h2>حالة السيرفر <span class="pill" id="srv-pill">…</span></h2>
+        <div class="sub">سيرفر داخلي على جهازك — البوابة والوسيط والقنوات والعمليات، بيانات حية</div>
+        <div class="status-grid">
+          <div class="status-cell"><div class="k">البوابة (Gateway)</div><div class="v"><span class="dot" id="dot-gw"></span><span id="txt-gw">…</span></div></div>
+          <div class="status-cell"><div class="k">الوسيط (Proxy)</div><div class="v"><span class="dot" id="dot-px"></span><span id="txt-px">…</span></div></div>
+          <div class="status-cell"><div class="k">تيليجرام</div><div class="v"><span class="dot" id="dot-tg"></span><span id="txt-tg">…</span></div></div>
+          <div class="status-cell"><div class="k">واتساب مباشر</div><div class="v"><span class="dot" id="dot-wa"></span><span id="txt-wa">…</span></div></div>
+        </div>
+        <div class="mt12" id="srv-kv"></div>
+      </div>
+
+      <div class="card">
+        <h2>التوكن والموديلات</h2>
+        <div class="sub">كل موديلات OpenRouter — المجانية شغالة، والمدفوعة مقفولة تماماً</div>
+        <div id="model-summary" class="muted"></div>
+        <div class="btn-row mt12">
+          <button class="btn" id="btn-autoswitch">⚡ تفعيل التبديل التلقائي</button>
+          <button class="btn ghost" id="btn-models">كل الموديلات</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>صحة السيرفر والتشغيل التلقائي</h2>
+        <div class="sub">التطبيق بيتأكد أن السيرفر شغال مع كل فتحة — وهنا بتشوف الفحص وبتتحكم فيه</div>
+        <div class="status-grid">
+          <div class="status-cell"><div class="k">البوابة (Gateway)</div><div class="v"><span class="dot" id="dot-h-gw"></span><span id="txt-h-gw">…</span></div></div>
+          <div class="status-cell"><div class="k">الوسيط (Proxy)</div><div class="v"><span class="dot" id="dot-h-px"></span><span id="txt-h-px">…</span></div></div>
+          <div class="status-cell"><div class="k">الجسر (Bridge)</div><div class="v"><span class="dot" id="dot-h-br"></span><span id="txt-h-br">…</span></div></div>
+          <div class="status-cell"><div class="k">النفق (Tunnel)</div><div class="v"><span class="dot" id="dot-h-tn"></span><span id="txt-h-tn">…</span></div></div>
+        </div>
+        <div class="muted mt8" id="health-last">آخر فحص: —</div>
+        <div class="btn-row mt12">
+          <button class="btn" id="btn-health-check">🔍 فحص دلوقتي</button>
+        </div>
+        <div class="muted mt8">التشغيل التلقائي شغال: المراقبون يعيدون تشغيل البوابة والوسيط والجسر والنفق تلقائيًا عند توقفهم. أزرار التشغيل / الإيقاف / إعادة التشغيل في شاشة السيرفر (VM) تحت تتحكم في السيرفر كله.</div>
+      </div>
+
+      <div class="card">
+        <h2>مفتاح السيرفر</h2>
+        <div class="sub">المفتاح اللي التطبيق بيستخدمه للاتصال بالسيرفر — محفوظ على السيرفر وبيشتغل تلقائيًا. عرضه محمي بكلمة سر انت اللي بتحددها، وبيتخفي لوحده بعد دقيقة.</div>
+        <div class="mt12"><span id="srv-key-status" class="pill grey">…</span></div>
+        <div id="key-set-wrap" class="mt12" style="display:none">
+          <div class="sub">عيّن كلمة سر لعرض المفتاح (8 أحرف على الأقل):</div>
+          <div class="or-row mt12">
+            <input id="key-pw-new" type="password" dir="ltr" placeholder="كلمة السر" autocomplete="new-password">
+            <button class="btn" id="btn-key-set">تعيين</button>
+          </div>
+        </div>
+        <div id="key-change-wrap" class="mt12" style="display:none">
+          <div class="sub">تغيير كلمة السر (لازم كلمة السر القديمة):</div>
+          <div class="or-row mt12">
+            <input id="key-pw-old" type="password" dir="ltr" placeholder="القديمة" autocomplete="current-password">
+            <button class="btn" id="btn-key-change">تغيير</button>
+          </div>
+          <div class="or-row mt12">
+            <input id="key-pw-new2" type="password" dir="ltr" placeholder="الجديدة (8 أحرف على الأقل)" autocomplete="new-password">
+          </div>
+        </div>
+        <div id="key-reveal-wrap" class="mt12" style="display:none">
+          <div class="or-row mt12">
+            <input id="key-pw" type="password" dir="ltr" placeholder="كلمة السر" autocomplete="current-password">
+            <button class="btn" id="btn-key-show">عرض المفتاح</button>
+          </div>
+        </div>
+        <div id="key-value-wrap" class="mt12" style="display:none">
+          <div class="logbox" id="key-value" dir="ltr"></div>
+          <div class="btn-row mt12">
+            <button class="btn" id="btn-key-copy">📋 نسخ</button>
+            <button class="btn ghost" id="btn-key-hide">إخفاء</button>
+          </div>
+          <div class="sub mt12">هيتخفي لوحده بعد 60 ثانية، أو لما تسيب الشاشة دي.</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>بيانات الدخول</h2>
+        <div class="sub">عنوان السيرفر والمفتاح وكلمة سر سطح المكتب — بتظهر بس بعد ما تكتب كلمة السر اللي عيّنتها في بطاقة «مفتاح السيرفر» فوق، وبتتخفي لوحدها بعد دقيقة. من غير كلمة السر مفيش أي حاجة بتظهر هنا.</div>
+        <div id="login-pw-wrap" class="mt12">
+          <div class="or-row mt12">
+            <input id="login-pw" type="password" dir="ltr" placeholder="كلمة السر" autocomplete="current-password">
+            <button class="btn" id="btn-login-show">عرض بيانات الدخول</button>
+          </div>
+        </div>
+        <div id="login-value-wrap" class="mt12" style="display:none">
+          <div class="kv"><span class="k">عنوان السيرفر</span><span class="v" id="login-url" dir="ltr"></span></div>
+          <div class="kv"><span class="k">مفتاح السيرفر</span><span class="v" id="login-token" dir="ltr"></span></div>
+          <div class="kv"><span class="k">كلمة سر سطح المكتب (VNC)</span><span class="v" id="login-vnc" dir="ltr"></span></div>
+          <div class="btn-row mt12">
+            <button class="btn" id="btn-login-copy">📋 نسخ الكل</button>
+            <button class="btn ghost" id="btn-login-hide">إخفاء</button>
+          </div>
+          <div class="sub mt12">هتتخفي لوحدها بعد 60 ثانية، أو لما تسيب الشاشة دي.</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>شاشة السيرفر (VM)</h2>
+        <div class="sub">الجهاز اللي شغال عليه السيرفر — استهلاكه والعمليات والسجلات، بيانات حية بتتحدث كل 10 ثواني وانت فاتح الشاشة دي</div>
+        <div class="status-grid">
+          <div class="status-cell"><div class="k">المعالج (CPU)</div><div class="v" id="vm-cpu">…</div></div>
+          <div class="status-cell"><div class="k">الذاكرة (RAM)</div><div class="v" id="vm-mem">…</div></div>
+          <div class="status-cell"><div class="k">القرص</div><div class="v" id="vm-disk">…</div></div>
+          <div class="status-cell"><div class="k">شغال من</div><div class="v" id="vm-uptime">…</div></div>
+        </div>
+        <div class="mt12" id="vm-procs"></div>
+        <div class="muted mt8" id="vm-pointer">العنوان: —</div>
+        <div class="muted mt8" id="vm-or">OpenRouter: —</div>
+        <div class="sub mt12">التحكم اليدوي — دوس على زر وهيتنفذ على السيرفر الحقيقي:</div>
+        <div class="mt12">
+          <div class="kv"><span class="k">السيرفر كله</span><span class="v">
+            <button class="btn ghost" id="btn-restart">↻ إعادة تشغيل</button>
+            <button class="btn danger" id="btn-stop">⏻ إيقاف</button>
+            <button class="btn" id="btn-start">▶ تشغيل</button>
+          </span></div>
+          <div class="muted mt8" id="srv-result"></div>
+          <div class="kv"><span class="k">البوابة (Gateway)</span><span class="v">
+            <button class="btn ghost" id="btn-vm-restart-gw">↻ إعادة تشغيل</button>
+            <button class="btn danger" id="btn-vm-stop-gw">⏻ إيقاف</button>
+            <button class="btn" id="btn-vm-start-gw">▶ تشغيل</button>
+          </span></div>
+          <div class="kv"><span class="k">الوسيط (Proxy)</span><span class="v">
+            <button class="btn ghost" id="btn-vm-restart-px">↻ إعادة تشغيل</button>
+            <button class="btn danger" id="btn-vm-stop-px">⏻ إيقاف</button>
+            <button class="btn" id="btn-vm-start-px">▶ تشغيل</button>
+          </span></div>
+          <div class="kv"><span class="k">الجسر (Bridge)</span><span class="v">
+            <button class="btn ghost" id="btn-vm-restart-br">↻ إعادة تشغيل</button>
+          </span></div>
+          <div class="kv"><span class="k">النفق (Tunnel)</span><span class="v">
+            <button class="btn ghost" id="btn-vm-restart-tn">↻ إعادة تشغيل</button>
+          </span></div>
+        </div>
+        <div class="sub mt12">الجسر والنفق ليهم إعادة تشغيل بس — إيقافهم بيقطع اتصال التطبيق نفسه، ومفيش طريقة ترجعهم من التطبيق.</div>
+        <div class="sub mt12">الطرفية (Terminal) — أوامر مباشرة على السيرفر من كيبورد الموبايل:</div>
+        <div class="logbox mt12" id="term-out">…</div>
+        <div class="or-row mt12">
+          <input id="term-input" type="text" dir="ltr" placeholder="ls" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <button class="btn" id="btn-term-run">▶ تشغيل</button>
+        </div>
+        <div class="sub mt12">مثال: <code>ls</code> ، <code>ps aux | head</code> ، <code>df -h</code> — قيم المفاتيح والرموز بتتغطى تلقائيًا في الناتج.</div>
+        <div class="sub mt12">سطح المكتب (Desktop) — تحكم كامل بالماوس والكيبورد من موبايلك، جنب التيرمينال:</div>
+        <div class="mt12" id="desktop-status"><span class="pill grey">…</span></div>
+        <div class="mt12" id="desktop-wrap" style="display:none">
+          <iframe id="desktop-frame" title="سطح المكتب" style="width:100%;height:480px;border:0;border-radius:12px;background:#000"></iframe>
+          <div class="btn-row mt12">
+            <button class="btn" id="btn-desktop-full">⛶ ملء الشاشة</button>
+            <button class="btn ghost" id="btn-desktop-restart">↻ إعادة تشغيل سطح المكتب</button>
+          </div>
+          <div class="sub mt12">سجّل دخولك لسطح المكتب بكلمة سر VNC من بطاقة «بيانات الدخول» فوق. المس = حركة الماوس، ضغطة = كليك، ضغطة مطوّلة = كليك يمين، وزر الكيبورد في شريط سطح المكتب بيفتح لوحة المفاتيح.</div>
+        </div>
+        <div class="sub mt12" id="desktop-hint" style="display:none">سطح المكتب واقف — دوس «إعادة تشغيل سطح المكتب».</div>
+        <div class="sub mt12">أحدث السجلات (من غير أي أسرار):</div>
+        <div class="logbox mt12" id="vm-logs">…</div>
+        <div class="btn-row mt12">
+          <button class="btn" id="btn-vm-refresh">↻ تحديث دلوقتي</button>
+        </div>
+        <div class="muted mt8" id="vm-last">آخر تحديث: —</div>
+      </div>
+
+      <div class="card">
+        <h2>التحكم في OpenClaw</h2>
+        <div class="sub">كل ما يخص OpenClaw — القنوات والإعدادات، بيانات حية من السيرفر نفسه</div>
+        <div class="sub mt12">القنوات:</div>
+        <div class="mt12" id="oc-channels"></div>
+        <div class="sub mt12">حالة الإعدادات (قراءة بس — من غير أي مفاتيح أو أسرار):</div>
+        <div class="mt12" id="oc-config"></div>
+        <div class="muted mt8">أي حاجة تانية (تعديل الإعدادات، الربط، الموافقات، السجلات) تتعمل من التيرمينال اللي فوق في شاشة الـ VM.</div>
+      </div>
+
+      <div class="card qr-box">
+        <h2 style="text-align:start">ربط واتساب</h2>
+        <div class="sub" style="text-align:start">امسح الكود بكاميرا واتساب من موبايلك (الأجهزة المرتبطة ← ربط جهاز) — الكود بيتجدد كل ٢٠ ثانية</div>
+        <div id="qr-state" class="pill grey">…</div>
+        <img id="qr-img" alt="رمز QR لربط واتساب" style="display:none">
+        <div class="hint" id="qr-hint"></div>
+        <button class="btn mt12" id="btn-qr">📷 كود QR جديد</button>
+      </div>
+
+      <div class="card">
+        <h2>سجلات السيرفر</h2>
+        <div class="sub">آخر ٥٠ سطر — من غير أي أسرار</div>
+        <div class="logtabs" id="log-tabs"></div>
+        <div class="logbox" id="log-box">…</div>
+      </div>
+    </section>
+
+    <section class="view" id="view-settings">
+      <div class="card">
+        <h2>مفتاح OpenRouter API</h2>
+        <div class="sub">المفتاح اللي بتدخله هنا هو اللي المحادثة هتستخدمه — حصتك وحسابك انت. بيظهر عادي في الحقل ده على موبايلك بس، وبيتحفظ نسخة منه على الهاتف. على السيرفر بيتخزن من غير إمكانية قراءته مرة تانية، ومش بيظهر في أي سجل أو تقرير.</div>
+        <div class="or-row mt12">
+          <input id="or-key-input" type="text" dir="ltr" placeholder="sk-or-v1-…" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <button class="btn" id="btn-or-apply">تطبيق المفتاح</button>
+        </div>
+        <div class="mt12"><span id="or-key-status" class="pill grey">…</span></div>
+        <div class="or-actions">
+          <button class="link-btn" id="btn-or-clear-local">مسح من الهاتف</button>
+          <button class="link-btn danger" id="btn-or-remove">إزالة المفتاح من السيرفر</button>
+        </div>
+        <div class="sub mt12">لو غيّرت المفتاح اكتبه هنا واضغط «تطبيق» — آخر مفتاح بتطبقه هو اللي بيشتغل. ولو شلت المفتاح بترجع المحادثة للمفتاح الحالي.</div>
+      </div>
+      <div class="card">
+        <h2>عن التطبيق</h2>
+        <div class="sub">Muse-Claw — مساعدك الشخصي على سيرفرك الخاص. المحادثة والتحكم والمفتاح كلهم بيشتغلوا من هنا، من غير أي اشتراك أو تكلفة.</div>
+      </div>
+    </section>
+  </main>
+
+  <nav class="tabbar">
+    <button id="tab-chat" class="on">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
+      المحادثة
+    </button>
+    
+    <button id="tab-control">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
+      السيرفر
+    </button>
+    <button id="tab-settings">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+      الإعدادات
+    </button>
+  </nav>
+
+  <div class="drawer-back" id="drawer-back"></div>
+  <aside class="drawer" id="drawer" aria-label="القائمة">
+    <div class="drawer-head">
+      <div class="avatar">🦞</div>
+      <div><h2>Muse-Claw</h2><p>سيرفر داخلي على جهازك</p></div>
+      <button class="icon-btn" id="drawer-close" aria-label="إغلاق القائمة">✕</button>
+    </div>
+    <div class="drawer-status">
+      <div class="row"><span class="dot" id="m-dot-gw"></span><span class="k">البوابة</span><span class="v" id="m-txt-gw">…</span></div>
+      <div class="row"><span class="dot" id="m-dot-px"></span><span class="k">الوسيط</span><span class="v" id="m-txt-px">…</span></div>
+      <div class="row"><span class="k">القرص</span><span class="v" id="m-disk">…</span></div>
+    </div>
+    <nav class="drawer-nav">
+      <button data-view="view-chat" data-tab="chat">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
+        المحادثة <span class="chev">‹</span>
+      </button>
+      <button data-view="view-control" data-tab="control">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
+        السيرفر <span class="chev">‹</span>
+      </button>
+      <button data-view="view-settings" data-tab="settings">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+        الإعدادات <span class="chev">‹</span>
+      </button>
+    </nav>
+    <div class="drawer-foot">الإصدار 1.0 • التحكم هنا داخلي فقط — لا يظهر للعلن</div>
+  </aside>
+
+  <div class="sheet-back" id="sheet-back">
+    <div class="sheet">
+      <header><h3 id="sheet-title">الموديلات</h3><button class="icon-btn" id="sheet-close" style="color:var(--muted)" aria-label="إغلاق">✕</button></header>
+      <div class="sheet-body" id="sheet-body"></div>
+    </div>
+  </div>
+
+  <div class="gate" id="gate" style="display:none">
+    <div class="logo">🦞</div>
+    <h2>Muse-Claw</h2>
+    <p>الصق رمز الوصول الخاص بالتطبيق مرة واحدة — يتحفظ على جهازك بس.</p>
+    <input id="gate-token" type="password" placeholder="رمز الوصول" autocomplete="off">
+    <button class="btn" id="gate-save">دخول</button>
+  </div>
+
+  <div class="toast" id="toast"></div>
+</div>
+<script>
+"use strict";
+/* Muse-Claw app — same-origin UI, Bearer token in localStorage.
+   The Android APK also injects the token as a request header, so the gate
+   never appears there. */
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmtBytes = (n) => {
+  if (n == null) return "";
+  const u = ["بايت","ك.ب","م.ب","ج.ب"]; let i = 0, v = +n;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return v.toFixed(v >= 100 || i === 0 ? 0 : 1) + " " + u[i];
+};
+const fmtTime = (iso) => {
+  try { const d = new Date(iso); return d.toLocaleTimeString("ar-EG", {hour:"2-digit", minute:"2-digit"}); }
+  catch (e) { return ""; }
+};
+const fmtDay = (iso) => {
+  try { const d = new Date(iso); return d.toLocaleDateString("ar-EG", {weekday:"long", day:"numeric", month:"long"}); }
+  catch (e) { return ""; }
+};
+
+let token = localStorage.getItem("claw_token") || "";
+let usage = null, statusData = null, models = [], counts = {};
+let currentPrimary = null, currentFallbacks = [];
+let toastTimer = null;
+/* Freshness cache for the control screen: loadStatus/loadUsage/loadVm and
+   loadOpenClaw used to fetch the same endpoints twice per cycle. */
+let lastStatusAt = 0, lastUsageAt = 0, lastVmAt = 0, lastVmData = null;
+
+function toast(msg) {
+  const t = $("#toast"); t.textContent = msg; t.classList.add("show");
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove("show"), 3200);
+}
+function showGate() { $("#gate").style.display = "flex"; }
+function hideGate() { $("#gate").style.display = "none"; }
+
+async function api(path, opts = {}) {
+  // The tunnel (serveo free tier) intermittently drops a request — empty
+  // response or HTTP 502 — for a few seconds while the link itself stays
+  // up; the dropped request never reaches the bridge (verified in the
+  // bridge log), so retrying it cannot duplicate a server-side action.
+  // 401 is terminal (bad token) and other 4xx errors are not retried.
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    // A request that stalls (slow fallback tunnel) must never hang the UI
+    // forever: fetch has no timeout of its own, so a stuck poll would pile
+    // up behind the next interval ticks. 12 s, then abort and retry.
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 12000);
+    try {
+      const res = await fetch(path, {
+        ...opts,
+        signal: ctrl.signal,
+        headers: { "Authorization": "Bearer " + token, ...(opts.headers || {}) },
+      });
+      if (res.status === 401) { showGate(); throw new Error("unauthorized"); }
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) return data;
+      if ([502, 503, 504].includes(res.status) && attempt < 2) {
+        await new Promise(r => setTimeout(r, 1500 * (attempt + 1)));
+        continue;
+      }
+      throw new Error(data.error || ("HTTP " + res.status));
+    } catch (e) {
+      if (e.message === "unauthorized") throw e;
+      lastErr = e;
+      if (attempt < 2) {
+        await new Promise(r => setTimeout(r, 1500 * (attempt + 1)));
+        continue;
+      }
+      throw lastErr;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw lastErr;
+}
+
+/* ---------- messages ---------- */
+function linkify(text) {
+  const parts = esc(text).split(/(https?:\/\/[^\s<]+)/g);
+  return parts.map((p) => /^https?:\/\//.test(p)
+    ? `<a href="${p}" target="_blank" rel="noopener">${p}</a>` : p).join("");
+}
+function fileHtml(f) {
+  const url = f.url;
+  const name = esc(f.name || "ملف");
+  const size = fmtBytes(f.size);
+  const mime = (f.mime || "").toLowerCase();
+  let media = "";
+  if (mime.startsWith("image/")) media = `<img class="att" src="${esc(url)}" alt="${name}" loading="lazy">`;
+  else if (mime.startsWith("video/")) media = `<video class="att" src="${esc(url)}" controls preload="metadata"></video>`;
+  else if (mime.startsWith("audio/")) media = `<audio class="att" src="${esc(url)}" controls preload="metadata"></audio>`;
+  return `${media}<div class="file-chip"><div class="fic">📄</div><div><div class="fname">${name}</div><div class="fsize">${size}</div></div><a class="dl" href="${esc(url)}?download=1" download>تنزيل</a></div>`;
+}
+/* ---------- messages: incremental render (no full rebuild) ---------- */
+/* The 10 s poll used to destroy + rebuild the WHOLE list on every tick:
+   every message re-created, images re-decoded, the pop animation replayed
+   on all of them, and the smooth-scroll restarted while the user scrolled
+   — the main source of chat lag, flicker and dropped frames. Now:
+   unchanged lists skip the DOM entirely; new messages are appended only
+   (pop animation on the new ones only); the DOM keeps the last MAX_MSGS
+   nodes. A full rebuild happens only when the list changes in the middle
+   (edit/delete) or shrinks, or on first load. */
+const MAX_MSGS = 100;
+let renderedIds = [];   // message keys in DOM order
+let renderedLastDay = "";
+function msgKey(m) { return m.id || (m.ts + "|" + m.role + "|" + (m.text || "").length); }
+function makeDaySep(day) {
+  const sep = document.createElement("div");
+  sep.className = "day-sep"; sep.textContent = day; sep.dataset.day = day;
+  return sep;
+}
+function makeMsgEl(m, animate) {
+  const div = document.createElement("div");
+  div.className = "msg " + (m.role === "user" ? "out" : "in") + (animate ? " new" : "");
+  div.dataset.mid = msgKey(m);
+  div.dataset.day = fmtDay(m.ts) || "";
+  let inner = "";
+  if (m.kind === "file" && m.file) inner += fileHtml(m.file);
+  if (m.text) inner += `<div class="mtext">${linkify(m.text)}</div>`;
+  const ticks = m.role === "user" ? `<span class="ticks">✓✓</span>` : "";
+  const model = m.model ? `<span class="model-tag">${esc(m.model.split("/").pop())}</span>` : "";
+  inner += `<div class="mtime">${model}<span>${fmtTime(m.ts)}</span>${ticks}</div>`;
+  div.innerHTML = inner;
+  return div;
+}
+function trimRendered(box) {
+  // Keep at most MAX_MSGS message nodes; drop oldest first, and a day-sep
+  // whose day no longer has any message left in the DOM. Returns how many
+  // message nodes were removed (renderedIds is trimmed by the same count).
+  let removed = 0;
+  let msgs = box.querySelectorAll(".msg");
+  while (msgs.length > MAX_MSGS) {
+    const first = msgs[0];
+    const day = first.dataset.day;
+    first.remove(); removed++;
+    if (day && !box.querySelector('.msg[data-day="' + day.replace(/"/g, "") + '"]')) {
+      const sep = box.querySelector('.day-sep[data-day="' + day.replace(/"/g, "") + '"]');
+      if (sep) sep.remove();
+    }
+    msgs = box.querySelectorAll(".msg");
+  }
+  return removed;
+}
+function renderMessages(list) {
+  const box = $("#messages");
+  const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 120;
+  const keys = list.map(msgKey);
+  // 1. Identical list (the common 10 s poll case) — touch nothing.
+  if (keys.length === renderedIds.length && keys.every((k, i) => k === renderedIds[i])) return;
+  // 2. Append-only — add just the new nodes (before the typing indicator
+  // when it is showing, so it stays last).
+  const isPrefix = renderedIds.length > 0 && renderedIds.length <= keys.length &&
+    renderedIds.every((k, i) => k === keys[i]);
+  if (isPrefix) {
+    const typing = document.getElementById("typing");
+    for (let i = renderedIds.length; i < list.length; i++) {
+      const m = list[i];
+      const day = fmtDay(m.ts);
+      if (day && day !== renderedLastDay) {
+        renderedLastDay = day;
+        const sep = makeDaySep(day);
+        if (typing) box.insertBefore(sep, typing); else box.appendChild(sep);
+      }
+      const el = makeMsgEl(m, true);
+      if (typing) box.insertBefore(el, typing); else box.appendChild(el);
+      renderedIds.push(keys[i]);
+    }
+    const removed = trimRendered(box);
+    if (removed) renderedIds.splice(0, removed);
+    if (nearBottom) box.scrollTo({top: box.scrollHeight, behavior: "smooth"});
+    return;
+  }
+  // 3. Anything else (first load, middle change, shrink) — full rebuild,
+  // without replaying the pop animation on old messages.
+  box.innerHTML = "";
+  renderedIds = []; renderedLastDay = "";
+  if (!list.length) {
+    box.innerHTML = `<div class="empty">أهلاً بيك 👋<br>اكتب رسالة لـ Muse-Claw، أو ابعت صورة / فيديو / ملف صوت من زرار المشبك.</div>`;
+    return;
+  }
+  const shown = list.slice(-MAX_MSGS);
+  for (const m of shown) {
+    const day = fmtDay(m.ts);
+    if (day && day !== renderedLastDay) { renderedLastDay = day; box.appendChild(makeDaySep(day)); }
+    box.appendChild(makeMsgEl(m, false));
+  }
+  renderedIds = shown.map(msgKey);
+  if (nearBottom) box.scrollTo({top: box.scrollHeight, behavior: "smooth"});
+}
+async function loadMessages() {
+  try { const d = await api("/api/messages"); renderMessages(d.messages || []); }
+  catch (e) { /* gate handles auth; transient errors stay silent */ }
+}
+function typingOn() {
+  const box = $("#messages");
+  if (document.getElementById("typing")) return;
+  const t = document.createElement("div");
+  t.className = "typing"; t.id = "typing"; t.innerHTML = "<i></i><i></i><i></i>";
+  box.appendChild(t); box.scrollTo({top: box.scrollHeight, behavior: "smooth"});
+}
+function typingOff() { const t = document.getElementById("typing"); if (t) t.remove(); }
+
+async function sendText() {
+  const input = $("#input");
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = ""; autoGrow();
+  $("#btn-send").disabled = true;
+  typingOn();
+  try {
+    await api("/api/chat", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ text }) });
+  } catch (e) {
+    if (e.message !== "unauthorized") {
+      const d = await api("/api/messages").catch(() => null);
+      if (d) renderMessages(d.messages || []);
+      toast("انتهت حصة النماذج المجانية اليوم — ترجع ٢:٠٠ الفجر");
+    }
+  } finally {
+    typingOff();
+    $("#btn-send").disabled = false;
+    loadMessages();
+  }
+}
+function autoGrow() {
+  const t = $("#input");
+  t.style.height = "auto";
+  t.style.height = Math.min(t.scrollHeight, 120) + "px";
+}
+
+/* ---------- upload ---------- */
+function uploadFile(file, caption) {
+  return new Promise((resolve, reject) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    if (caption) fd.append("caption", caption);
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api/upload");
+    xhr.setRequestHeader("Authorization", "Bearer " + token);
+    const prog = $("#upload-prog");
+    prog.style.display = "block";
+    $("#upload-label").textContent = "جارٍ رفع " + file.name + "…";
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) $("#upload-fill").style.width = Math.round(e.loaded / e.total * 100) + "%";
+    };
+    xhr.onload = () => {
+      prog.style.display = "none"; $("#upload-fill").style.width = "0%";
+      if (xhr.status === 401) { showGate(); reject(new Error("unauthorized")); return; }
+      try { const d = JSON.parse(xhr.responseText); d.ok ? resolve(d) : reject(new Error(d.error || "upload failed")); }
+      catch (e) { reject(new Error("bad response")); }
+    };
+    xhr.onerror = () => { prog.style.display = "none"; reject(new Error("network error")); };
+    xhr.send(fd);
+  });
+}
+
+/* ---------- usage / models ---------- */
+function renderUsage() {
+  if (!usage) return;
+  const key = usage.key || {};
+  const used = key.freeDailyUsed, limit = key.freeDailyLimit, rem = key.freeDailyRemaining;
+  const fill = $("#usage-fill"), text = $("#usage-text"), note = $("#usage-note"), reset = $("#usage-reset");
+  if (used == null || limit == null) {
+    text.innerHTML = "<b>الاستخدام اليومي غير متاح حالياً</b>";
+    fill.style.width = "0%"; reset.textContent = ""; note.textContent = "";
+    return;
+  }
+  const pct = Math.min(100, Math.round(used / limit * 100));
+  text.innerHTML = `استخدمت <b>${used} من ${limit}</b> طلب — الباقي <b>${rem}</b>`;
+  fill.style.width = pct + "%";
+  fill.className = "usage-fill" + (rem === 0 ? " out" : pct >= 80 ? " warn" : "");
+  if (usage.resetAt) {
+    const d = new Date(usage.resetAt);
+    reset.textContent = "يتجدد " + d.toLocaleTimeString("ar-EG", {hour:"2-digit", minute:"2-digit"});
+  }
+  note.textContent = rem === 0
+    ? "الحصة خلصت — الردود النصية ترجع ٢:٠٠ الفجر، بس إرسال الملفات شغال."
+    : `النموذج الحالي: ${currentPrimary ? currentPrimary.split("/").pop() : "—"}`;
+  $("#presence-text").textContent = rem === 0 ? "الحصة خلصت — يرجع ٢:٠٠ الفجر" : "متصل بالسيرفر";
+  document.querySelector("#presence .dot").classList.toggle("off", rem === 0);
+}
+async function loadUsage() {
+  try {
+    const d = await api("/api/usage");
+    usage = d; lastUsageAt = Date.now(); models = d.models || []; counts = d.usageCounts || {};
+    currentPrimary = d.currentPrimary; currentFallbacks = d.currentFallbacks || [];
+    renderUsage(); renderModelSummary();
+  } catch (e) { /* silent; retry next poll */ }
+}
+function freeList() { return models.filter((m) => String(m.id).endsWith(":free")); }
+function renderModelSummary() {
+  const free = freeList();
+  const el = $("#model-summary");
+  el.textContent = free.length
+    ? `${free.length} نموذج مجاني من ${models.length} موديل — الحالي: ${currentPrimary ? currentPrimary.split("/").pop() : "—"}`
+    : "تعذّر تحميل قائمة الموديلات";
+}
+function openSheet(title, bodyHtml) {
+  $("#sheet-title").textContent = title;
+  $("#sheet-body").innerHTML = bodyHtml;
+  $("#sheet-back").classList.add("open");
+}
+function closeSheet() { $("#sheet-back").classList.remove("open"); }
+function openModels() {
+  const free = [...freeList()].sort((a, b) => (counts[a.id]?.attempts || 0) - (counts[b.id]?.attempts || 0));
+  const paid = models.filter((m) => !String(m.id).endsWith(":free"));
+  let html = `<div class="muted" style="margin-bottom:6px">مرتبة بالأقل استخداماً — دوس «استخدمه دلوقتي» لتبديل النموذج الحالي.</div>`;
+  for (const m of free) {
+    const used = counts[m.id]?.attempts || 0;
+    const cur = m.id === currentPrimary ? ` <span class="pill">الحالي</span>` : "";
+    html += `<div class="model-row"><div class="mi"><div class="mn">${esc(m.name || m.id)}${cur}</div><div class="ms">${esc(m.id)}</div></div><span class="use">${used} طلب</span><button class="btn ghost" data-use="${esc(m.id)}">استخدمه دلوقتي</button></div>`;
+  }
+  if (paid.length) {
+    html += `<div class="muted mt12">موديلات مدفوعة (${paid.length}) — مقفولة، مش هتتستخدم أبداً:</div>`;
+    for (const m of paid) {
+      html += `<div class="model-row"><div class="mi"><div class="mn">${esc(m.name || m.id)}</div><div class="ms">${esc(m.id)}</div></div><span class="lock">🔒 مدفوع</span></div>`;
+    }
+  }
+  openSheet("كل الموديلات", html);
+  document.querySelectorAll("[data-use]").forEach((b) => b.addEventListener("click", async () => {
+    const id = b.getAttribute("data-use");
+    b.disabled = true;
+    try {
+      const d = await api("/api/models/apply", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ primary: id, fallbacks: currentFallbacks }) });
+      if (d.ok) { toast("تم — النموذج الحالي: " + id.split("/").pop()); closeSheet(); loadUsage(); }
+      else toast("تعذّر التبديل");
+    } catch (e) { toast("تعذّر التبديل"); }
+    b.disabled = false;
+  }));
+}
+async function activateAutoSwitch() {
+  const free = [...freeList()].sort((a, b) => (counts[a.id]?.attempts || 0) - (counts[b.id]?.attempts || 0));
+  if (!free.length) { toast("لا يوجد نماذج مجانية"); return; }
+  const primary = free[0].id;
+  const fallbacks = free.slice(1, 10).map((m) => m.id);
+  try {
+    const d = await api("/api/models/apply", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ primary, fallbacks }) });
+    if (d.ok) { toast("التبديل التلقائي شغال — يبدأ بالأقل استخداماً ويبدّل لوحده"); loadUsage(); }
+    else toast("تعذّر التفعيل");
+  } catch (e) { toast("تعذّر التفعيل"); }
+}
+
+/* ---------- control ---------- */
+function setDot(id, txtId, ok, label) {
+  const dot = $(id), txt = $(txtId);
+  if (dot) dot.className = "dot" + (ok ? "" : " off");
+  if (txt) txt.textContent = label;
+}
+async function loadStatus() {
+  try {
+    const d = await api("/api/status");
+    statusData = d;
+    lastStatusAt = Date.now();
+    setDot("#dot-gw", "#txt-gw", d.gatewayUp, d.gatewayUp ? "شغال" : "واقف");
+    setDot("#dot-px", "#txt-px", d.proxyUp, d.proxyUp ? "شغال" : "واقف");
+    const tg = d.channels && d.channels.telegram;
+    const tgOk = !!(tg && tg.connected);
+    setDot("#dot-tg", "#txt-tg", tgOk, tgOk ? "متصل" : "غير متصل");
+    const waLinked = d.qr && d.qr.linked;
+    setDot("#dot-wa", "#txt-wa", waLinked, waLinked ? "مربوط" : "مش مربوط");
+    setDot("#m-dot-gw", "#m-txt-gw", d.gatewayUp, d.gatewayUp ? "شغال" : "واقف");
+    setDot("#m-dot-px", "#m-txt-px", d.proxyUp, d.proxyUp ? "شغال" : "واقف");
+    const pill = $("#srv-pill");
+    if (d.stopped) { pill.textContent = "موقوف"; pill.className = "pill red"; }
+    else if (d.gatewayUp && d.proxyUp) { pill.textContent = "شغال"; pill.className = "pill"; }
+    else { pill.textContent = "فيه مشكلة"; pill.className = "pill gold"; }
+    const disk = d.disk || {};
+    const freeGb = disk.free != null ? (disk.free / 1e9).toFixed(0) + " ج.ب فاضية" : "—";
+    const diskTotal = disk.total != null ? " من " + (disk.total / 1e9).toFixed(0) + " ج.ب" : "";
+    const mDisk = $("#m-disk"); if (mDisk) mDisk.textContent = freeGb + diskTotal;
+    const mem = d.memory || {};
+    const memText = (mem.total != null && mem.available != null)
+      ? ((mem.total - mem.available) / 1e9).toFixed(1) + " مستخدمة من " + (mem.total / 1e9).toFixed(1) + " ج.ب"
+      : "—";
+    $("#srv-kv").innerHTML =
+      `<div class="kv"><span class="k">مساحة القرص الفاضية</span><span class="v">${freeGb}${diskTotal}</span></div>` +
+      `<div class="kv"><span class="k">الذاكرة (RAM)</span><span class="v">${memText}</span></div>` +
+      `<div class="kv"><span class="k">حمل المعالج</span><span class="v">${(d.load || []).map((x) => (+x).toFixed(2)).join(" / ") || "—"}</span></div>` +
+      `<div class="kv"><span class="k">الأنوية</span><span class="v">${d.cpus ?? "—"}</span></div>` +
+      `<div class="kv"><span class="k">رسائل الوسيط</span><span class="v">أرسل ${d.relay ? d.relay.sent : 0} • استقبل ${d.relay ? d.relay.processed : 0}</span></div>` +
+      (d.processes || []).map((p) => {
+        const det = [
+          p.cpu != null ? `CPU ${(+p.cpu).toFixed(1)}%` : "",
+          p.mem != null ? `ذاكرة ${(+p.mem).toFixed(1)}%` : "",
+          p.uptime ? `منذ ${esc(p.uptime)}` : "",
+        ].filter(Boolean).join(" • ");
+        return `<div class="kv"><span class="k">${esc(p.label)} (PID ${esc(p.pid)})</span><span class="v">شغال${det ? " • " + det : ""}</span></div>`;
+      }).join("");
+    if (d.lastResult) $("#srv-result").textContent = "آخر أمر: " + d.lastResult;
+    renderQr(d.qr);
+    loadHealth();
+    loadKeyStatus();
+  } catch (e) { /* silent */ }
+}
+function fmtHealthTime(ts) {
+  if (!ts) return "—";
+  try { return new Date(ts * 1000).toLocaleTimeString("ar-EG", { hour: "2-digit", minute: "2-digit", second: "2-digit" }); } catch (e) { return "—"; }
+}
+function renderHealth(h) {
+  if (!h) return;
+  setDot("#dot-h-gw", "#txt-h-gw", h.gateway, h.gateway ? "شغال" : "واقف");
+  setDot("#dot-h-px", "#txt-h-px", h.proxy, h.proxy ? "شغال" : "واقف");
+  setDot("#dot-h-br", "#txt-h-br", h.bridge, h.bridge ? "شغال" : "واقف");
+  setDot("#dot-h-tn", "#txt-h-tn", h.tunnel, h.tunnel ? "شغال" : "واقف");
+  const last = $("#health-last");
+  if (last) last.textContent = "آخر فحص: " + fmtHealthTime(h.at) + " — " + (h.ok ? "كل حاجة شغالة ✅" : "فيه حاجة واقفة ⚠️") + (h.full ? " (فحص كامل)" : "");
+}
+async function loadHealth() {
+  try { renderHealth(await api("/api/health")); } catch (e) { /* silent */ }
+}
+/* ---------- server key status: booleans only, the value never appears ---------- */
+let keyHideTimer = null;
+function hideKeyValue() {
+  const w = $("#key-value-wrap"); if (w) w.style.display = "none";
+  const v = $("#key-value"); if (v) v.textContent = "";
+  if (keyHideTimer) { clearTimeout(keyHideTimer); keyHideTimer = null; }
+}
+async function loadKeyStatus() {
+  try {
+    const d = await api("/api/key/status");
+    const el = $("#srv-key-status");
+    if (!el) return;
+    if (d.verified) { el.textContent = "محفوظ وشغال ✅ — التطبيق متصل بيه"; el.className = "pill"; }
+    else if (d.stored) { el.textContent = "محفوظ — بس مش متأكد إنه شغال ⚠️"; el.className = "pill gold"; }
+    else { el.textContent = "غير محفوظ ⚠️"; el.className = "pill red"; }
+    $("#key-set-wrap").style.display = d.passwordSet ? "none" : "";
+    $("#key-change-wrap").style.display = d.passwordSet ? "" : "none";
+    $("#key-reveal-wrap").style.display = d.passwordSet ? "" : "none";
+    if (!d.passwordSet) hideKeyValue();
+    if (!d.passwordSet) hideLoginData();
+  } catch (e) { /* silent */ }
+}
+async function setKeyPassword() {
+  const pw = $("#key-pw-new").value;
+  if (pw.length < 8) { toast("كلمة السر لازم 8 أحرف على الأقل"); return; }
+  try {
+    const d = await api("/api/key/set-password", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ password: pw }) });
+    if (d.ok) { toast("تم تعيين كلمة السر ✅"); $("#key-pw-new").value = ""; loadKeyStatus(); }
+    else toast("تعذّر تعيين كلمة السر");
+  } catch (e) { toast("تعذّر تعيين كلمة السر"); }
+}
+async function changeKeyPassword() {
+  const oldPw = $("#key-pw-old").value, nw = $("#key-pw-new2").value;
+  if (nw.length < 8) { toast("كلمة السر الجديدة لازم 8 أحرف على الأقل"); return; }
+  try {
+    const d = await api("/api/key/set-password", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ password: nw, oldPassword: oldPw }) });
+    if (d.ok) { toast("تم تغيير كلمة السر ✅"); $("#key-pw-old").value = ""; $("#key-pw-new2").value = ""; }
+    else toast(d.error === "wrong-old-password" ? "كلمة السر القديمة غلط" : "تعذّر تغيير كلمة السر");
+  } catch (e) { toast("تعذّر تغيير كلمة السر"); }
+}
+async function revealKey() {
+  const pw = $("#key-pw").value;
+  if (!pw) { toast("اكتب كلمة السر الأول"); return; }
+  try {
+    const d = await api("/api/key/reveal", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ password: pw }) });
+    if (d.ok && d.token) {
+      $("#key-value").textContent = d.token;
+      $("#key-value-wrap").style.display = "";
+      $("#key-pw").value = "";
+      if (keyHideTimer) clearTimeout(keyHideTimer);
+      keyHideTimer = setTimeout(hideKeyValue, 60000);
+    } else if (d.error === "locked") { toast("مقفول مؤقتًا — جرّب تاني بعد شوية"); }
+    else if (d.error === "no-password") { toast("عيّن كلمة سر الأول"); loadKeyStatus(); }
+    else toast("كلمة السر غلط");
+  } catch (e) { toast("تعذّر عرض المفتاح"); }
+}
+async function copyKey() {
+  const v = $("#key-value").textContent;
+  if (!v) return;
+  try { await navigator.clipboard.writeText(v); toast("اتنسخ ✅"); }
+  catch (e) { toast("تعذّر النسخ — انسخه يدويًا"); }
+}
+/* ---------- login data: same password + lockout as the key reveal ---------- */
+/* One password for both cards (set in the key card above). Nothing in this
+   card is visible without it; values auto-hide after 60 s, same as the key. */
+let loginHideTimer = null;
+function hideLoginData() {
+  const w = $("#login-value-wrap"); if (w) w.style.display = "none";
+  ["login-url", "login-token", "login-vnc"].forEach((id) => { const e = $(id); if (e) e.textContent = ""; });
+  if (loginHideTimer) { clearTimeout(loginHideTimer); loginHideTimer = null; }
+}
+async function revealLoginData() {
+  const pw = $("#login-pw").value;
+  if (!pw) { toast("اكتب كلمة السر الأول"); return; }
+  try {
+    const d = await api("/api/key/reveal-login-data", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ password: pw }) });
+    if (d.ok) {
+      $("#login-url").textContent = d.url || "";
+      $("#login-token").textContent = d.token || "";
+      $("#login-vnc").textContent = d.vnc_password || "";
+      $("#login-value-wrap").style.display = "";
+      $("#login-pw").value = "";
+      if (loginHideTimer) clearTimeout(loginHideTimer);
+      loginHideTimer = setTimeout(hideLoginData, 60000);
+    } else if (d.error === "locked") { toast("مقفول مؤقتًا — جرّب تاني بعد شوية"); }
+    else if (d.error === "no-password") { toast("عيّن كلمة سر الأول من بطاقة المفتاح"); loadKeyStatus(); }
+    else if (d.error === "desktop-not-ready") { toast("سطح المكتب لسه بيتجهز — جرّب تاني بعد شوية"); }
+    else toast("كلمة السر غلط");
+  } catch (e) { toast("تعذّر عرض بيانات الدخول"); }
+}
+async function copyLoginData() {
+  const parts = [$("#login-url").textContent, $("#login-token").textContent, $("#login-vnc").textContent].filter(Boolean);
+  if (!parts.length) return;
+  try { await navigator.clipboard.writeText(parts.join("\n")); toast("اتنسخ ✅"); }
+  catch (e) { toast("تعذّر النسخ — انسخه يدويًا"); }
+}
+/* ---------- desktop: noVNC in the VM screen, next to the terminal ---------- */
+/* The terminal above is untouched. The desktop loads in an iframe from the
+   bridge (token-authenticated static files); its WebSocket uses a one-time
+   ticket from /api/desktop/ticket, so no secret ever sits in a URL the
+   user can see. The VNC password is typed into noVNC's own prompt — it
+   comes from the login-data card above. */
+let desktopTicket = null, desktopWasRunning = false;
+async function loadDesktop() {
+  try {
+    const d = await api("/api/desktop/status");
+    const el = $("#desktop-status");
+    if (!el) return;
+    if (d.running) {
+      el.innerHTML = '<span class="pill">شغال ✅ — 1280×800</span>';
+      $("#desktop-wrap").style.display = "";
+      $("#desktop-hint").style.display = "none";
+      if (!desktopWasRunning) { desktopTicket = null; await openDesktop(); }
+      desktopWasRunning = true;
+    } else {
+      el.innerHTML = '<span class="pill red">واقف ⚠️</span>';
+      $("#desktop-wrap").style.display = "none";
+      $("#desktop-hint").style.display = "";
+      desktopWasRunning = false;
+    }
+  } catch (e) { /* silent */ }
+}
+async function openDesktop() {
+  try {
+    const d = await api("/api/desktop/ticket", { method: "POST", headers: {"Content-Type": "application/json"}, body: "{}" });
+    if (!d.ok || !d.ticket) return;
+    desktopTicket = d.ticket;
+    // The VNC password is supplied to noVNC so the desktop opens
+    // directly (it used to stall at a password prompt, and the
+    // no-password retries blacklisted 127.0.0.1 in Xvnc). The password
+    // never appears in any log: the bridge logs method + path only.
+    const pw = d.vnc_password ? "&password=" + encodeURIComponent(d.vnc_password) : "";
+    $("#desktop-frame").src = "/desktop/vnc.html?autoconnect=1&resize=scale&path=desktop/ws/" + d.ticket + pw;
+  } catch (e) { /* silent */ }
+}
+async function restartDesktop() {
+  if (!confirm("إعادة تشغيل سطح المكتب هتقطع الاتصال الحالي بيه لثواني. متأكد؟")) return;
+  try {
+    await api("/api/desktop/restart", { method: "POST", headers: {"Content-Type": "application/json"}, body: "{}" });
+    toast("بيتم إعادة تشغيل سطح المكتب…");
+    desktopTicket = null; desktopWasRunning = false;
+    const f = $("#desktop-frame"); if (f) f.src = "about:blank";
+    setTimeout(loadDesktop, 8000);
+  } catch (e) { toast("تعذّر إعادة تشغيل سطح المكتب"); }
+}
+function toggleDesktopFull() {
+  const f = $("#desktop-frame"); if (!f) return;
+  const big = f.style.height === "85vh";
+  f.style.height = big ? "480px" : "85vh";
+  if (!big) f.scrollIntoView();
+}
+/* ---------- terminal: direct bash on the server ---------- */
+async function runTerminal() {
+  const input = $("#term-input"), out = $("#term-out");
+  if (!input || !out) return;
+  const cmd = input.value.trim();
+  if (!cmd) return;
+  out.textContent += (out.textContent.trim() === "…" ? "" : "\n") + "$ " + cmd + "\n";
+  out.scrollTop = out.scrollHeight;
+  input.value = "";
+  try {
+    const d = await api("/api/terminal", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ command: cmd }) });
+    if (d.ok) out.textContent += (d.output || "") + `\n[exit ${d.exit_code}]`;
+    else out.textContent += "خطأ: " + (d.error || "تعذّر تنفيذ الأمر");
+  } catch (e) { out.textContent += "تعذّر تنفيذ الأمر"; }
+  out.scrollTop = out.scrollHeight;
+  input.focus();
+}
+/* ---------- VM screen: live server state ---------- */
+function fmtUptime(sec) {
+  if (sec == null) return "—";
+  const d = Math.floor(sec / 86400), h = Math.floor(sec % 86400 / 3600), m = Math.floor(sec % 3600 / 60);
+  if (d > 0) return `${d} يوم ${h} ساعة`;
+  if (h > 0) return `${h} ساعة ${m} دقيقة`;
+  return `${m} دقيقة`;
+}
+function fmtMb(mb) {
+  if (mb == null) return "—";
+  return mb >= 1024 ? (mb / 1024).toFixed(1) + " GB" : mb + " MB";
+}
+async function loadVm() {
+  try {
+    const d = await api("/api/vm");
+    lastVmData = d; lastVmAt = Date.now();
+    $("#vm-cpu").textContent = d.cpu_load_1m != null
+      ? `${d.cpu_load_1m.toFixed(2)} / ${d.cpu_load_5m.toFixed(2)} / ${d.cpu_load_15m.toFixed(2)}` : "—";
+    $("#vm-mem").textContent = d.mem_used_mb != null
+      ? `${fmtMb(d.mem_used_mb)} من ${fmtMb(d.mem_total_mb)}` : "—";
+    $("#vm-disk").textContent = d.disk_free_mb != null
+      ? `${fmtMb(d.disk_free_mb)} فاضي من ${fmtMb(d.disk_total_mb)}` : "—";
+    $("#vm-uptime").textContent = fmtUptime(d.uptime_seconds);
+    $("#vm-procs").innerHTML = (d.processes || []).map((p) => {
+      const det = p.status === "running"
+        ? [p.pid ? "PID " + p.pid : "", p.uptime_seconds != null ? "منذ " + fmtUptime(p.uptime_seconds) : ""].filter(Boolean).join(" • ")
+        : "واقف";
+      return `<div class="kv"><span class="k"><span class="dot${p.status === "running" ? "" : " off"}"></span> ${esc(p.name)}</span><span class="v">${esc(det)}</span></div>`;
+    }).join("");
+    $("#vm-pointer").textContent = d.pointer && d.pointer.url
+      ? `العنوان: ${d.pointer.url}${d.pointer.updated_utc ? " · آخر تحديث " + d.pointer.updated_utc : ""}` : "العنوان: —";
+    const or = d.openrouter || {};
+    $("#vm-or").textContent = or.requests_used != null
+      ? `OpenRouter: ${or.requests_used} / ${or.requests_limit} طلب اليوم — بيتجدد ${or.reset_at || ""}` : "OpenRouter: —";
+    $("#vm-logs").textContent = (d.recent_logs || []).length
+      ? d.recent_logs.map((l) => `[${l.source}]${l.time ? " " + l.time : ""} ${l.line}`).join("\n") : "لا يوجد سجلات بعد.";
+    $("#vm-logs").scrollTo({top: $("#vm-logs").scrollHeight, behavior: "smooth"});
+    $("#vm-last").textContent = "آخر تحديث: " + new Date().toLocaleTimeString("ar-EG");
+    loadDesktop();
+  } catch (e) { /* silent */ }
+}
+/* ---------- OpenClaw control: channels + config status ---------- */
+/* Read-only, from the same /api/status + /api/usage + /api/vm data the
+   app already fetches. No token/key value is ever rendered, and the raw
+   config file is never shown — only model names, channel states, uptimes. */
+async function loadOpenClaw() {
+  try {
+    // Reuse the fresh results loadStatus/loadUsage/loadVm already fetched
+    // instead of hitting the same endpoints again (3 round trips saved
+    // per control-screen refresh cycle).
+    const now = Date.now();
+    const needSt = !(statusData && now - lastStatusAt < 35000);
+    const needUs = !(usage && now - lastUsageAt < 35000);
+    const needVm = !(lastVmData && now - lastVmAt < 35000);
+    const [st, us, vm] = await Promise.all([
+      needSt ? api("/api/status") : Promise.resolve(statusData),
+      needUs ? api("/api/usage") : Promise.resolve(usage),
+      needVm ? api("/api/vm") : Promise.resolve(lastVmData),
+    ]);
+    if (needSt) { statusData = st; lastStatusAt = Date.now(); }
+    if (needUs) { usage = us; lastUsageAt = Date.now(); }
+    if (needVm) { lastVmData = vm; lastVmAt = Date.now(); }
+    renderOcChannels(st);
+    renderOcConfig(st, us, vm);
+  } catch (e) { /* silent */ }
+}
+function renderOcChannels(st) {
+  const el = $("#oc-channels");
+  if (!el) return;
+  const ch = (st && st.channels) || {};
+  const tg = ch.telegram || {};
+  const dc = ch.discord || {};
+  const wa = ch.whatsapp || {};
+  const waLinked = !!((st && st.qr && st.qr.linked) || wa.linked);
+  const tgBot = (tg.probe && tg.probe.bot && tg.probe.bot.username) ||
+    (tg.probe && tg.probe.botInfo && tg.probe.botInfo.username) || "";
+  const tgState = tg.connected ? "متصل ✅" : (tg.configured ? "متهيأ — مش متصل ⚠️" : "غير متهيأ");
+  const tgDetail = [tgBot ? "@" + tgBot : "", tg.mode ? "وضع: " + tg.mode : ""].filter(Boolean).join(" · ");
+  const waState = waLinked ? "مربوط ✅" : "مش مربوط";
+  const dcState = dc.configured ? (dc.connected ? "متصل ✅" : "متهيأ — مش متصل ⚠️") : "غير متهيأ — التوكن لسه متلصقش";
+  el.innerHTML =
+    `<div class="kv"><span class="k">تيليجرام${tgDetail ? " · " + esc(tgDetail) : ""}</span><span class="v">${esc(tgState)}</span></div>` +
+    `<div class="kv"><span class="k">واتساب مباشر</span><span class="v">${esc(waState)}${waLinked ? "" : ` <button class="btn ghost" id="btn-oc-qr">📷 بدء الربط (QR)</button>`}</span></div>` +
+    `<div class="kv"><span class="k">ديسكورد</span><span class="v">${esc(dcState)}</span></div>`;
+  const b = $("#btn-oc-qr");
+  if (b) b.addEventListener("click", startQr);
+}
+function renderOcConfig(st, us, vm) {
+  const el = $("#oc-config");
+  if (!el) return;
+  const ch = (st && st.channels) || {};
+  const enabled = [];
+  if (ch.telegram && ch.telegram.configured) enabled.push("تيليجرام");
+  if (ch.whatsapp && ch.whatsapp.configured) enabled.push("واتساب");
+  if (ch.discord && ch.discord.configured) enabled.push("ديسكورد");
+  const up = {};
+  ((vm && vm.processes) || []).forEach((p) => { up[p.name] = p.uptime_seconds; });
+  const upLine = ["البوابة", "الوسيط", "الجسر"].map((n) =>
+    `${n}: ${up[n] != null ? fmtUptime(up[n]) : "—"}`).join(" · ");
+  el.innerHTML =
+    `<div class="kv"><span class="k">الموديل الحالي</span><span class="v">${esc((us && us.currentPrimary) || "—")}</span></div>` +
+    `<div class="kv"><span class="k">الاحتياطي</span><span class="v">${esc(((us && us.currentFallbacks) || []).join("، ") || "—")}</span></div>` +
+    `<div class="kv"><span class="k">القنوات المفعّلة</span><span class="v">${esc(enabled.join("، ") || "—")}</span></div>` +
+    `<div class="kv"><span class="k">شغالين من</span><span class="v">${esc(upLine)}</span></div>`;
+}
+async function checkHealthNow() {
+  const btn = $("#btn-health-check");
+  try {
+    if (btn) btn.disabled = true;
+    const d = await api("/api/health/check", { method: "POST" });
+    renderHealth(d);
+    toast(d.ok ? "الفحص تم — كل حاجة شغالة ✅" : "الفحص تم — فيه حاجة واقفة ⚠️");
+  } catch (e) { toast("تعذّر تنفيذ الفحص"); }
+  if (btn) btn.disabled = false;
+}
+function renderQr(qr) {
+  if (!qr) return;
+  const state = $("#qr-state"), img = $("#qr-img"), hint = $("#qr-hint");
+  if (qr.linked) {
+    state.textContent = "✅ مربوط — واتساب متصل مباشرة"; state.className = "pill";
+    img.style.display = "none"; hint.textContent = "";
+  } else if (qr.running) {
+    state.textContent = "⏳ كود شغال — امسح بسرعة"; state.className = "pill gold";
+    img.style.display = "block";
+    img.src = "/api/qr/image?t=" + (qr.pngMtime || Date.now());
+    hint.textContent = qr.qrAgeSec != null ? `عمر الكود الحالي: ${qr.qrAgeSec} ثانية (بيتجدد كل ~٢٠ ثانية)` : "";
+  } else {
+    state.textContent = "غير مربوط"; state.className = "pill grey";
+    img.style.display = "none"; hint.textContent = "دوس «كود QR جديد» وابدأ الربط.";
+  }
+}
+async function serverCmd(cmd, confirmMsg) {
+  if (confirmMsg && !confirm(confirmMsg)) return;
+  try {
+    const d = await api("/api/server", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ command: cmd }) });
+    toast(d.result || "تم إرسال الأمر");
+    setTimeout(loadStatus, 3000);
+  } catch (e) { toast("تعذّر تنفيذ الأمر"); }
+}
+/* ---------- VM manual controls: one component at a time ---------- */
+/* Same /api/server + executor path as the whole-server buttons, only the
+   command word differs. restart-bridge / restart-tunnel kill the very
+   connection this call rides on, so a failed fetch there means the
+   command was sent and the component is restarting — not an error. */
+async function vmComponentCmd(cmd, confirmMsg) {
+  if (confirmMsg && !confirm(confirmMsg)) return;
+  const disconnecting = (cmd === "restart-bridge" || cmd === "restart-tunnel");
+  try {
+    const d = await api("/api/server", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ command: cmd }) });
+    if (d.ok) toast(d.result || "تم إرسال الأمر");
+    else toast(d.error === "command-pending" ? "فيه أمر لسه متنفذش — استنى شوية وحاول تاني" : "تعذّر تنفيذ الأمر");
+  } catch (e) {
+    if (disconnecting) toast("تم الإرسال — بيعيد التشغيل، التطبيق هيعيد الاتصال لوحده");
+    else toast("تعذّر تنفيذ الأمر");
+  }
+  setTimeout(() => { loadVm(); loadOpenClaw(); }, 5000);
+  setTimeout(() => { loadVm(); loadOpenClaw(); loadStatus(); }, 20000);
+  if (!disconnecting) setTimeout(loadStatus, 3000);
+}
+async function startQr() {
+  try {
+    const d = await api("/api/qr/start", { method: "POST" });
+    toast(d.result || "بدأ توليد الكود — أول كود بعد ~٦٠ ثانية");
+    setTimeout(loadStatus, 5000);
+  } catch (e) { toast("تعذّر بدء الكود"); }
+}
+let currentLog = "gateway";
+async function loadLogs() {
+  try {
+    const d = await api("/api/logs");
+    const tabs = $("#log-tabs");
+    const names = { gateway: "البوابة", proxy: "الوسيط", watchdog: "الحارس", control: "التحكم" };
+    tabs.innerHTML = Object.keys(names).map((k) =>
+      `<button data-log="${k}" class="${k === currentLog ? "on" : ""}">${names[k]}</button>`).join("");
+    tabs.querySelectorAll("button").forEach((b) => b.addEventListener("click", () => { currentLog = b.getAttribute("data-log"); loadLogs(); }));
+    const lines = (d.logs && d.logs[currentLog]) || [];
+    $("#log-box").textContent = lines.length ? lines.join("\n") : "لا يوجد سجلات بعد.";
+    $("#log-box").scrollTo({top: $("#log-box").scrollHeight, behavior: "smooth"});
+  } catch (e) { /* silent */ }
+}
+
+/* ---------- settings: OpenRouter key ---------- */
+/* The key is visible in the field on the user's own phone and kept in a
+   local copy there (localStorage). The server never sends it back. */
+const OR_KEY_LS = "museclaw.openrouterKey";
+function renderOrKeyStatus(d) {
+  const el = $("#or-key-status");
+  const hasLocal = !!localStorage.getItem(OR_KEY_LS);
+  if (d.active) {
+    el.textContent = "المفتاح مفعّل ✅ — المحادثة تستخدمه الآن";
+    el.className = "pill";
+  } else if (d.saved) {
+    el.textContent = "مفتاح محفوظ على السيرفر — اضغط «تطبيق» لتفعيله";
+    el.className = "pill gold";
+  } else if (hasLocal) {
+    el.textContent = "المفتاح محفوظ على هذا الهاتف فقط — اضغط «تطبيق» لحفظه وتفعيله";
+    el.className = "pill gold";
+  } else {
+    el.textContent = "لا يوجد مفتاح محفوظ بعد";
+    el.className = "pill grey";
+  }
+}
+async function loadOrKeyStatus() {
+  try { renderOrKeyStatus(await api("/api/settings/openrouter-key")); }
+  catch (e) { /* silent */ }
+}
+async function applyOrKey() {
+  const key = $("#or-key-input").value.trim();
+  if (!key) { toast("اكتب المفتاح الأول"); return; }
+  const btn = $("#btn-or-apply");
+  btn.disabled = true; btn.textContent = "جارٍ التطبيق…";
+  try {
+    const d = await api("/api/settings/openrouter-key", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ key }),
+    });
+    localStorage.setItem(OR_KEY_LS, key);
+    if (d.probe === "quota") toast("تم تطبيق المفتاح ✅ — لكن حصته اليومية مستنفدة");
+    else toast("تم تطبيق المفتاح ✅ — المحادثة تستخدمه الآن");
+    renderOrKeyStatus({ saved: true, active: true });
+    loadUsage();
+  } catch (e) {
+    const msg = e.message === "invalid-key" ? "المفتاح غير صالح — تأكد منه وحاول مجددًا"
+      : e.message === "validation-unavailable" ? "تعذّر التحقق من المفتاح — تحقق من الاتصال وحاول مجددًا"
+      : e.message === "store-failed" ? "تعذّر حفظ المفتاح — حاول مجددًا"
+      : e.message === "bad-key" ? "صيغة المفتاح غير صحيحة — لازم يبدأ بـ sk-or-"
+      : "تعذّر تطبيق المفتاح — حاول مجددًا";
+    toast(msg);
+    loadOrKeyStatus();
+  } finally { btn.disabled = false; btn.textContent = "تطبيق المفتاح"; }
+}
+
+/* ---------- navigation drawer (menu) ---------- */
+/* Opens from the app-bar menu button. Back (system/WebView) closes it
+   first: opening pushes a history entry, and closing via the UI goes back
+   one entry so the stack stays clean. */
+let drawerOpen = false, drawerPushed = false;
+function markDrawerNav() {
+  const cur = (document.querySelector(".view.active") || {}).id || "view-chat";
+  document.querySelectorAll(".drawer-nav button").forEach((b) => {
+    b.classList.toggle("on", b.getAttribute("data-view") === cur);
+  });
+}
+function openDrawer() {
+  drawerOpen = true; drawerPushed = false;
+  $("#drawer").classList.add("open");
+  $("#drawer-back").classList.add("show");
+  markDrawerNav();
+  loadStatus();
+  try { history.pushState({ drawer: 1 }, ""); drawerPushed = true; } catch (e) { /* no history */ }
+}
+function closeDrawer(viaHistory) {
+  if (!drawerOpen) return;
+  drawerOpen = false;
+  $("#drawer").classList.remove("open");
+  $("#drawer-back").classList.remove("show");
+  if (!viaHistory && drawerPushed) { drawerPushed = false; history.back(); }
+}
+window.addEventListener("popstate", () => {
+  if (drawerOpen) { drawerPushed = false; closeDrawer(true); }
+});
+
+/* ---------- pull-to-refresh guard (native SwipeRefreshLayout) ---------- */
+/* The WebView page is fixed-height (100dvh, overflow hidden), so Android
+   cannot tell when the inner chat/view is scrolled: without this, a
+   downward drag inside a scrolled chat is stolen as pull-to-refresh (and
+   reloads the whole page). The native side reads this flag through
+   window.MuseClawScroll and only allows the refresh gesture when the
+   visible scroller is at the very top. Inert when the interface is
+   absent (plain browser). */
+let scrollReportQueued = false;
+function reportScrollTop() {
+  if (scrollReportQueued) return;
+  scrollReportQueued = true;
+  requestAnimationFrame(() => {
+    scrollReportQueued = false;
+    try {
+      if (!window.MuseClawScroll || !window.MuseClawScroll.setAtTop) return;
+      const view = document.querySelector(".view.active");
+      const scroller = (view && view.id === "view-chat") ? $("#messages") : view;
+      window.MuseClawScroll.setAtTop(!scroller || scroller.scrollTop <= 0);
+    } catch (e) { /* no bridge */ }
+  });
+}
+$("#messages").addEventListener("scroll", reportScrollTop, { passive: true });
+document.querySelectorAll(".view").forEach((v) =>
+  v.addEventListener("scroll", reportScrollTop, { passive: true }));
+
+/* ---------- tabs / wiring ---------- */
+function switchTab(name) {
+  document.querySelectorAll(".view").forEach((v) => v.classList.remove("active"));
+  $("#view-" + name).classList.add("active");
+  $("#tab-chat").classList.toggle("on", name === "chat");
+  $("#tab-control").classList.toggle("on", name === "control");
+  $("#tab-settings").classList.toggle("on", name === "settings");
+  markDrawerNav();
+  if (name !== "control") hideKeyValue();
+  if (name !== "control") hideLoginData();
+  if (name === "chat") loadMessages();
+  if (name === "control") { loadStatus(); loadLogs(); loadVm(); loadOpenClaw(); }
+  if (name === "settings") { loadOrKeyStatus(); }
+  reportScrollTop();
+}
+$("#tab-chat").addEventListener("click", () => switchTab("chat"));
+$("#tab-control").addEventListener("click", () => switchTab("control"));
+$("#tab-settings").addEventListener("click", () => switchTab("settings"));
+$("#btn-menu").addEventListener("click", openDrawer);
+$("#drawer-close").addEventListener("click", () => closeDrawer());
+$("#drawer-back").addEventListener("click", () => closeDrawer());
+document.querySelectorAll(".drawer-nav button").forEach((b) => {
+  b.addEventListener("click", () => {
+    const tab = b.getAttribute("data-tab");
+    closeDrawer();
+    if (tab) switchTab(tab);
+  });
+});
+$("#btn-or-apply").addEventListener("click", applyOrKey);
+$("#or-key-input").addEventListener("keydown", (e) => { if (e.key === "Enter") applyOrKey(); });
+$("#btn-or-clear-local").addEventListener("click", () => {
+  localStorage.removeItem(OR_KEY_LS);
+  $("#or-key-input").value = "";
+  toast("تم مسح المفتاح من هذا الهاتف");
+  loadOrKeyStatus();
+});
+$("#btn-or-remove").addEventListener("click", async () => {
+  if (!window.confirm("إزالة المفتاح من السيرفر؟ هترجع المحادثة للمفتاح الحالي.")) return;
+  try {
+    await api("/api/settings/openrouter-key/remove", { method: "POST" });
+    localStorage.removeItem(OR_KEY_LS);
+    $("#or-key-input").value = "";
+    toast("تمت إزالة المفتاح");
+  } catch (e) { toast("تعذّرت الإزالة — حاول مجددًا"); }
+  loadOrKeyStatus(); loadUsage();
+});
+$("#btn-send").addEventListener("click", sendText);
+$("#input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendText(); }
+});
+$("#input").addEventListener("input", autoGrow);
+$("#btn-attach").addEventListener("click", () => $("#file-input").click());
+$("#file-input").addEventListener("change", async (e) => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file) return;
+  try { await uploadFile(file, ""); toast("تم إرسال " + file.name); loadMessages(); }
+  catch (err) { toast("تعذّر رفع الملف: " + err.message); }
+});
+$("#btn-model").addEventListener("click", () => { loadUsage().then(openModels); });
+$("#btn-models").addEventListener("click", () => { loadUsage().then(openModels); });
+$("#btn-autoswitch").addEventListener("click", activateAutoSwitch);
+$("#btn-qr").addEventListener("click", startQr);
+$("#btn-restart").addEventListener("click", () => serverCmd("restart"));
+$("#btn-start").addEventListener("click", () => serverCmd("start"));
+$("#btn-stop").addEventListener("click", () => serverCmd("stop", "إيقاف السيرفر يوقف Muse-Claw على واتساب وتيليجرام. متأكد؟"));
+$("#btn-health-check").addEventListener("click", checkHealthNow);
+$("#btn-key-set").addEventListener("click", setKeyPassword);
+$("#btn-key-change").addEventListener("click", changeKeyPassword);
+$("#btn-key-show").addEventListener("click", revealKey);
+$("#btn-key-copy").addEventListener("click", copyKey);
+$("#btn-key-hide").addEventListener("click", hideKeyValue);
+$("#btn-login-show").addEventListener("click", revealLoginData);
+$("#btn-login-copy").addEventListener("click", copyLoginData);
+$("#btn-login-hide").addEventListener("click", hideLoginData);
+$("#btn-desktop-full").addEventListener("click", toggleDesktopFull);
+$("#btn-desktop-restart").addEventListener("click", restartDesktop);
+$("#login-pw").addEventListener("keydown", (e) => { if (e.key === "Enter") revealLoginData(); });
+$("#key-pw").addEventListener("keydown", (e) => { if (e.key === "Enter") revealKey(); });
+$("#key-pw-new").addEventListener("keydown", (e) => { if (e.key === "Enter") setKeyPassword(); });
+$("#btn-term-run").addEventListener("click", runTerminal);
+$("#term-input").addEventListener("keydown", (e) => { if (e.key === "Enter") runTerminal(); });
+$("#btn-vm-refresh").addEventListener("click", loadVm);
+$("#btn-vm-restart-gw").addEventListener("click", () => vmComponentCmd("restart-gateway"));
+$("#btn-vm-stop-gw").addEventListener("click", () => vmComponentCmd("stop-gateway", "إيقاف البوابة يوقف Muse-Claw على كل القنوات. متأكد؟"));
+$("#btn-vm-start-gw").addEventListener("click", () => vmComponentCmd("start-gateway"));
+$("#btn-vm-restart-px").addEventListener("click", () => vmComponentCmd("restart-proxy"));
+$("#btn-vm-stop-px").addEventListener("click", () => vmComponentCmd("stop-proxy", "إيقاف الوسيط يوقف المحادثة والموديلات. متأكد؟"));
+$("#btn-vm-start-px").addEventListener("click", () => vmComponentCmd("start-proxy"));
+$("#btn-vm-restart-br").addEventListener("click", () => vmComponentCmd("restart-bridge", "إعادة تشغيل الجسر هتقطع اتصال التطبيق ~30 ثانية وبعدها هيرجع لوحده. متأكد؟"));
+$("#btn-vm-restart-tn").addEventListener("click", () => vmComponentCmd("restart-tunnel", "إعادة تشغيل النفق هتغيّر عنوان السيرفر — التطبيق هيعيد الاتصال لوحده خلال دقائق. متأكد؟"));
+$("#sheet-close").addEventListener("click", closeSheet);
+$("#sheet-back").addEventListener("click", (e) => { if (e.target.id === "sheet-back") closeSheet(); });
+$("#btn-image").addEventListener("click", () => {
+  const prompt = window.prompt("اوصف الصورة اللي عايز Muse-Claw يبعتها:");
+  if (!prompt || !prompt.trim()) return;
+  typingOn();
+  api("/api/bot-image", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ prompt: prompt.trim() }) })
+    .then(() => { toast("وصلت الصورة ✅"); loadMessages(); })
+    .catch(() => toast("تعذّر توليد الصورة — جرّب تاني"))
+    .finally(typingOff);
+});
+$("#gate-save").addEventListener("click", () => {
+  const v = $("#gate-token").value.trim();
+  if (!v) return;
+  token = v;
+  localStorage.setItem("claw_token", token);
+  hideGate();
+  boot();
+});
+$("#gate-token").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#gate-save").click(); });
+
+/* ---------- boot / polling ---------- */
+let qrPoll = null;
+function boot() {
+  loadMessages(); loadUsage(); loadStatus();
+  const savedKey = localStorage.getItem(OR_KEY_LS);
+  if (savedKey) $("#or-key-input").value = savedKey;
+  loadOrKeyStatus();
+  setInterval(() => { if ($("#view-chat").classList.contains("active")) loadMessages(); }, 10000);
+  setInterval(loadUsage, 30000);
+  setInterval(() => { if ($("#view-control").classList.contains("active")) loadStatus(); }, 30000);
+  setInterval(() => { if ($("#view-control").classList.contains("active")) loadLogs(); }, 30000);
+  setInterval(() => { if ($("#view-control").classList.contains("active")) loadOpenClaw(); }, 30000);
+  setInterval(() => { if ($("#view-control").classList.contains("active")) loadVm(); }, 10000);
+  qrPoll = setInterval(() => {
+    if (!$("#view-control").classList.contains("active")) return;
+    api("/api/qr/status").then((d) => renderQr(d)).catch(() => {});
+  }, 5000);
+}
+if (!token) showGate(); else boot();
+</script>
+</body>
+</html>
