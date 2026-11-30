@@ -170,6 +170,8 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
 .model-row .mi{flex:1;min-width:0}
 .model-row .mn{font-weight:600;font-size:14.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .model-row .ms{font-size:12.5px;color:var(--muted)}
+.mdesc{font-size:12px;opacity:.85;margin-top:3px;line-height:1.55;white-space:normal}
+.md{font-size:12px;opacity:.9;margin-top:2px;line-height:1.5;white-space:normal}
 .model-row .use{font-size:12.5px;color:var(--muted);white-space:nowrap}
 .lock{color:var(--muted);font-size:12px;font-weight:700}
 .qr-box{text-align:center}
@@ -302,6 +304,7 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
       <div class="card">
         <h2>التوكن والموديلات</h2>
         <div class="sub">كل موديلات OpenRouter — المجانية شغالة، والمدفوعة مقفولة تماماً</div>
+        <div id="account-box" class="mt12"></div>
         <div id="model-summary" class="muted"></div>
         <div class="btn-row mt12">
           <button class="btn" id="btn-autoswitch">⚡ تفعيل التبديل التلقائي</button>
@@ -846,15 +849,97 @@ async function loadUsage() {
     const d = await api("/api/usage");
     usage = d; lastUsageAt = Date.now(); models = d.models || []; counts = d.usageCounts || {};
     currentPrimary = d.currentPrimary; currentFallbacks = d.currentFallbacks || [];
-    renderUsage(); renderModelSummary();
+    renderUsage(); renderModelSummary(); loadAccount();
   } catch (e) { /* silent; retry next poll */ }
 }
-function freeList() { return models.filter((m) => String(m.id).endsWith(":free")); }
+/* ---------- account + full live models (direct OpenRouter link) ---------- */
+/* The account card and the models sheet talk STRAIGHT to OpenRouter through
+   the bridge: /api/key/account reads GET /api/v1/key with the ACTIVE key
+   (the app-entered key when one is applied, else the server key), and
+   /api/models/list fetches GET /api/v1/models live on every call — the
+   same data openrouter.ai/models is built from. No account name, email,
+   or model list is baked into this page anywhere. */
+let account = null, lastAccountAt = 0;
+let fullModels = null, fullModelsMeta = null;
+function fmtNum(n) {
+  if (n == null || n === "—") return "—";
+  return Number(n).toLocaleString("en-US");
+}
+async function loadAccount(force) {
+  if (!force && account && Date.now() - lastAccountAt < 60000) { renderAccount(); return; }
+  try {
+    const d = await api("/api/key/account");
+    account = d; lastAccountAt = Date.now(); renderAccount();
+  } catch (e) { /* silent; retry next poll */ }
+}
+function renderAccount() {
+  const el = $("#account-box"); if (!el) return;
+  if (!account || !account.ok) {
+    el.innerHTML = `<div class="muted">تعذّر تحميل بيانات حساب OpenRouter — جرّب تاني بعد شوية.</div>`;
+    return;
+  }
+  const a = account;
+  const src = a.source === "app" ? "مفتاح التطبيق" : "مفتاح السيرفر";
+  const plan = a.isFreeTier ? "مجاني" : "مدفوع";
+  const lim = a.limit == null ? "بلا حد" : fmtNum(a.limit);
+  const rl = a.rateLimit || {};
+  const rlTxt = (rl.requests == null || rl.requests < 0) ? "بلا حد" : `${fmtNum(rl.requests)} طلب / ${rl.interval || ""}`;
+  const tag = a.stale ? `<span class="pill gold">نسخة محفوظة</span>` : `<span class="pill">مباشر</span>`;
+  el.innerHTML =
+    `<div class="kv"><span class="k">الحساب</span><span class="v">${esc(a.label || "—")} ${tag}</span></div>` +
+    `<div class="kv"><span class="k">المفتاح النشط</span><span class="v">${src}</span></div>` +
+    `<div class="kv"><span class="k">الخطة</span><span class="v">${plan}</span></div>` +
+    `<div class="kv"><span class="k">الاستخدام الكلي</span><span class="v">${fmtNum(a.usage ?? "—")} / ${lim}</span></div>` +
+    `<div class="kv"><span class="k">الحصة اليومية المجانية</span><span class="v">${a.freeDailyUsed ?? "—"} من ${a.freeDailyLimit ?? "—"} — الباقي ${a.freeDailyRemaining ?? "—"}</span></div>` +
+    `<div class="kv"><span class="k">حد الطلبات</span><span class="v">${rlTxt}</span></div>`;
+}
+async function loadFullModels() {
+  const d = await api("/api/models/list");
+  fullModels = d.models || []; fullModelsMeta = d; models = fullModels;
+  return d;
+}
+function pricePerM(v) {
+  const n = parseFloat(v);
+  if (!n) return "مجاني";
+  return "$" + (n * 1e6).toFixed(2) + " / مليون توكن";
+}
+function modelDetails(m) {
+  const p = m.pricing || {};
+  const lines = [];
+  if (m.description) lines.push(`<div class="mdesc">${esc(String(m.description).slice(0, 220))}</div>`);
+  const bits = [];
+  if (m.context_length != null) bits.push(`السياق: ${fmtNum(m.context_length)} توكن`);
+  const arch = m.architecture || {};
+  if (arch.modality) bits.push(`النوع: ${esc(arch.modality)}`);
+  const tp = m.top_provider || {};
+  if (tp.max_completion_tokens != null) bits.push(`أقصى إخراج: ${fmtNum(tp.max_completion_tokens)} توكن`);
+  if (bits.length) lines.push(`<div class="md">${bits.join(" • ")}</div>`);
+  const pr = [];
+  pr.push(`إدخال: ${pricePerM(p.prompt)}`);
+  pr.push(`إخراج: ${pricePerM(p.completion)}`);
+  if (parseFloat(p.request || 0)) pr.push(`طلب: ${pricePerM(p.request)}`);
+  if (parseFloat(p.image || 0)) pr.push(`صورة: ${pricePerM(p.image)}`);
+  if (parseFloat(p.input_cache_read || 0)) pr.push(`كاش قراءة: ${pricePerM(p.input_cache_read)}`);
+  if (parseFloat(p.input_cache_write || 0)) pr.push(`كاش كتابة: ${pricePerM(p.input_cache_write)}`);
+  lines.push(`<div class="md">${pr.join(" • ")}</div>`);
+  const prl = m.per_request_limits;
+  if (prl) {
+    const lb = [];
+    if (prl.prompt_tokens != null) lb.push(`حد الطلب: ${fmtNum(prl.prompt_tokens)} توكن`);
+    if (prl.completion_tokens != null) lb.push(`حد الإخراج: ${fmtNum(prl.completion_tokens)} توكن`);
+    if (lb.length) lines.push(`<div class="md">${lb.join(" • ")}</div>`);
+  }
+  const sp = m.supported_parameters || [];
+  if (sp.length) lines.push(`<div class="md">إعدادات مدعومة (${sp.length}): ${esc(sp.join("، "))}</div>`);
+  return lines.join("");
+}
+function freeList() { return (fullModels || models).filter((m) => String(m.id).endsWith(":free")); }
 function renderModelSummary() {
-  const free = freeList();
+  const list = (fullModels && fullModels.length) ? fullModels : models;
+  const free = list.filter((m) => String(m.id).endsWith(":free"));
   const el = $("#model-summary");
   el.textContent = free.length
-    ? `${free.length} نموذج مجاني من ${models.length} موديل — الحالي: ${currentPrimary ? currentPrimary.split("/").pop() : "—"}`
+    ? `${free.length} نموذج مجاني من ${list.length} موديل — الحالي: ${currentPrimary ? currentPrimary.split("/").pop() : "—"}`
     : "تعذّر تحميل قائمة الموديلات";
 }
 function openSheet(title, bodyHtml) {
@@ -863,19 +948,26 @@ function openSheet(title, bodyHtml) {
   $("#sheet-back").classList.add("open");
 }
 function closeSheet() { $("#sheet-back").classList.remove("open"); }
-function openModels() {
-  const free = [...freeList()].sort((a, b) => (counts[a.id]?.attempts || 0) - (counts[b.id]?.attempts || 0));
-  const paid = models.filter((m) => !String(m.id).endsWith(":free"));
-  let html = `<div class="muted" style="margin-bottom:6px">مرتبة بالأقل استخداماً — دوس «استخدمه دلوقتي» لتبديل النموذج الحالي.</div>`;
+async function openModels() {
+  let meta = fullModelsMeta;
+  try { meta = await loadFullModels(); }
+  catch (e) { /* fall back to whatever list we already have */ }
+  const list = (fullModels && fullModels.length) ? fullModels : models;
+  const free = [...list.filter((m) => String(m.id).endsWith(":free"))].sort((a, b) => (counts[a.id]?.attempts || 0) - (counts[b.id]?.attempts || 0));
+  const paid = list.filter((m) => !String(m.id).endsWith(":free"));
+  const upd = meta && meta.updatedUtc ? new Date(meta.updatedUtc) : null;
+  const srcTxt = meta ? (meta.source === "live" ? "مباشر من OpenRouter" : "نسخة محفوظة — تعذّر الوصول لـ OpenRouter") : "";
+  const updTxt = upd ? `آخر تحديث: ${upd.toLocaleString("ar-EG", {hour:"2-digit", minute:"2-digit", day:"numeric", month:"numeric"})}` : "";
+  let html = `<div class="muted" style="margin-bottom:6px">مرتبة بالأقل استخداماً — دوس «استخدمه دلوقتي» لتبديل النموذج الحالي. ${updTxt}${srcTxt ? " • " + srcTxt : ""}</div>`;
   for (const m of free) {
     const used = counts[m.id]?.attempts || 0;
     const cur = m.id === currentPrimary ? ` <span class="pill">الحالي</span>` : "";
-    html += `<div class="model-row"><div class="mi"><div class="mn">${esc(m.name || m.id)}${cur}</div><div class="ms">${esc(m.id)}</div></div><span class="use">${used} طلب</span><button class="btn ghost" data-use="${esc(m.id)}">استخدمه دلوقتي</button></div>`;
+    html += `<div class="model-row"><div class="mi"><div class="mn">${esc(m.name || m.id)}${cur}</div><div class="ms">${esc(m.id)}</div>${modelDetails(m)}</div><span class="use">${used} طلب</span><button class="btn ghost" data-use="${esc(m.id)}">استخدمه دلوقتي</button></div>`;
   }
   if (paid.length) {
     html += `<div class="muted mt12">موديلات مدفوعة (${paid.length}) — مقفولة، مش هتتستخدم أبداً:</div>`;
     for (const m of paid) {
-      html += `<div class="model-row"><div class="mi"><div class="mn">${esc(m.name || m.id)}</div><div class="ms">${esc(m.id)}</div></div><span class="lock">🔒 مدفوع</span></div>`;
+      html += `<div class="model-row"><div class="mi"><div class="mn">${esc(m.name || m.id)}</div><div class="ms">${esc(m.id)}</div>${modelDetails(m)}</div><span class="lock">🔒 مدفوع</span></div>`;
     }
   }
   openSheet("كل الموديلات", html);
@@ -1359,7 +1451,7 @@ async function applyOrKey() {
     if (d.probe === "quota") toast("تم تطبيق المفتاح ✅ — لكن حصته اليومية مستنفدة");
     else toast("تم تطبيق المفتاح ✅ — المحادثة تستخدمه الآن");
     renderOrKeyStatus({ saved: true, active: true });
-    loadUsage();
+    loadUsage(); loadAccount(true); loadFullModels().catch(() => {});
   } catch (e) {
     const msg = e.message === "invalid-key" ? "المفتاح غير صالح — تأكد منه وحاول مجددًا"
       : e.message === "validation-unavailable" ? "تعذّر التحقق من المفتاح — تحقق من الاتصال وحاول مجددًا"
@@ -1471,7 +1563,7 @@ $("#btn-or-remove").addEventListener("click", async () => {
     $("#or-key-input").value = "";
     toast("تمت إزالة المفتاح");
   } catch (e) { toast("تعذّرت الإزالة — حاول مجددًا"); }
-  loadOrKeyStatus(); loadUsage();
+  loadOrKeyStatus(); loadUsage(); loadAccount(true);
 });
 $("#btn-send").addEventListener("click", sendText);
 $("#input").addEventListener("keydown", (e) => {
