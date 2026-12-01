@@ -825,12 +825,18 @@ def clear_account_cache():
 
 
 def chat_order(state: dict) -> list:
-    """Model try order: current primary, then fallbacks, then remaining free
-    models ordered by least total attempts (ties keep catalog order)."""
+    """Model try order: the CURRENT primary FIRST — free or paid, it is
+    his explicit choice (user bug report 2026-12-01: the header showed
+    the paid primary gemini-neon-latest while every reply came from a
+    free nemotron model, because a paid primary was never tried first).
+    Then fallbacks, then remaining free models ordered by least total
+    attempts (ties keep catalog order). A paid primary that 402s (no
+    paid balance) is skipped by do_chat and the chain moves on to the
+    free models, so a zero balance can never break chat."""
     counts = model_usage_counts()
     ordered: list = []
     primary = state.get("currentPrimary")
-    if primary and str(primary).endswith(":free"):
+    if primary:
         ordered.append(str(primary))
     for fb in state.get("currentFallbacks") or []:
         if str(fb).endswith(":free") and str(fb) not in ordered:
@@ -842,10 +848,11 @@ def chat_order(state: dict) -> list:
 
 
 def all_models_order(state: dict) -> list:
-    """Full auto-switch chain (v1.2.0): every FREE model first (chat_order),
-    then every PAID model in live-catalog order. Paid models are only
-    TRIED: with no paid balance they answer 402 and the chain moves on.
-    No billing, top-up or purchase call exists anywhere — a paid model
+    """Full auto-switch chain (v1.2.0): the CURRENT primary first
+    (chat_order — free or paid, his explicit choice), then every FREE
+    model, then every PAID model in live-catalog order. Paid models are
+    only TRIED: with no paid balance they answer 402 and the chain moves
+    on. No billing, top-up or purchase call exists anywhere — a paid model
     can only answer if the account already holds paid balance (the user
     topped up his own account 2026-12-01). The source is the LIVE
     catalog in state (disk cache is only the unreachable-fallback);
@@ -1019,9 +1026,10 @@ def proxy_chat(model: str, messages: list):
 
 
 def do_chat(user_text: str):
-    """Auto-switch chain: every free model first (least-used-first), then
-    every paid model. A paid model is only TRIED — with $0 paid balance it
-    402s and the chain moves on; nothing is ever bought or topped up.
+    """Auto-switch chain: the current primary FIRST (free or paid), then
+    every free model (least-used-first), then every paid model. A paid
+    model is only TRIED — with $0 paid balance it 402s and the chain
+    moves on; nothing is ever bought or topped up.
     Returns a result dict (never raises); on success "model" is the model
     that actually answered, and "detail" says what was tried."""
     state = openrouter_state()
@@ -4275,6 +4283,12 @@ class Handler(BaseHTTPRequestHandler):
                     {
                         "primary": str(payload["primary"]),
                         "fallbacks": [str(f) for f in (payload.get("fallbacks") or [])],
+                        # The models sheet sends this so a manual "use now"
+                        # keeps the FULL fallback chain: without it do_apply
+                        # caps fallbacks at 32 and silently destroys the
+                        # 436-model chain (user bug 2026-12-01: his chain
+                        # dropped to 32 the moment he picked a paid model).
+                        "allow_paid_fallbacks": bool(payload.get("allow_paid_fallbacks")),
                     }
                 ),
             )
