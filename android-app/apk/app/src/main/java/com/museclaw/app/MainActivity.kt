@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -180,6 +181,18 @@ class MainActivity : AppCompatActivity() {
     // exactly once, and its result grants/denies every queued request.
     private val pendingMicRequests = mutableListOf<PermissionRequest>()
     private var micDialogShowing = false
+    // v1.2.3: native recording (MediaRecorder over the MuseClawRecorder
+    // JS bridge — see setupWebView). WebView getUserMedia fails on the
+    // user's Galaxy A56 with NotReadableError "Could not start audio
+    // source" even with the OS permission granted and no other app
+    // holding the mic (no green mic dot) — the WebView audio source
+    // itself cannot start on this device. The native MediaRecorder uses
+    // the same permission and MIC source through Android's own audio
+    // framework, bypassing the WebView audio stack entirely. JS races
+    // both paths on one tap (first success wins, silent switch).
+    private var nativeRecorder: MediaRecorder? = null
+    private var nativeRecFile: File? = null
+    private var pendingNativeRecStart = false
     private val micPermissionLauncher: ActivityResultLauncher<String> =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             micDialogShowing = false
@@ -199,7 +212,102 @@ class MainActivity : AppCompatActivity() {
                     Toast.LENGTH_SHORT
                 ).show()
             }
+            // v1.2.3: a pending native recording start resumes here (the
+            // shared dialog also serves the WebView permission requests
+            // queued above, so one grant can satisfy both race sides).
+            if (pendingNativeRecStart) {
+                pendingNativeRecStart = false
+                if (granted) {
+                    try { startNativeRecording() } catch (_: Throwable) { }
+                } else {
+                    nativeRecError("NotAllowedError", "permission denied")
+                }
+            }
         }
+
+    // ---- v1.2.3 native recording (MuseClawRecorder JS bridge) ----
+    // Every outcome is reported to JS through window.__nativeRecStarted /
+    // __nativeRecError / __nativeRecStopped — the Kotlin side never shows
+    // a toast here: JS switches silently (user instruction 2026-12-01:
+    // no error messages in the switching path at all).
+    private fun jsNativeCallback(js: String) {
+        runOnUiThread {
+            try { webView?.evaluateJavascript(js, null) } catch (_: Throwable) { }
+        }
+    }
+
+    private fun nativeRecError(name: String, msg: String) {
+        val detail = (if (name.isBlank()) "Error" else name) +
+            (if (msg.isBlank()) "" else ": $msg")
+        jsNativeCallback(
+            "window.__nativeRecError && window.__nativeRecError(" +
+                JSONObject.quote(detail) + ")")
+    }
+
+    private fun stopNativeRecorderSilently() {
+        val rec = nativeRecorder
+        nativeRecorder = null
+        if (rec != null) {
+            try { rec.stop() } catch (_: Throwable) { }
+            try { rec.release() } catch (_: Throwable) { }
+        }
+        try { nativeRecFile?.delete() } catch (_: Throwable) { }
+        nativeRecFile = null
+    }
+
+    private fun startNativeRecording() {
+        // Stale recording from a page reload / lost race — never leak the mic.
+        stopNativeRecorderSilently()
+        try {
+            val f = File(cacheDir, "voice-note-" + System.currentTimeMillis() + ".m4a")
+            val rec = MediaRecorder()
+            rec.setAudioSource(MediaRecorder.AudioSource.MIC)
+            rec.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            rec.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            rec.setAudioSamplingRate(44100)
+            rec.setAudioEncodingBitRate(64000)
+            rec.setOutputFile(f.absolutePath)
+            rec.prepare()
+            rec.start()
+            nativeRecorder = rec
+            nativeRecFile = f
+            jsNativeCallback("window.__nativeRecStarted && window.__nativeRecStarted()")
+        } catch (e: Throwable) {
+            try { nativeRecorder?.release() } catch (_: Throwable) { }
+            nativeRecorder = null
+            try { nativeRecFile?.delete() } catch (_: Throwable) { }
+            nativeRecFile = null
+            nativeRecError(e.javaClass.simpleName, e.message ?: "")
+        }
+    }
+
+    private fun stopNativeRecording() {
+        val rec = nativeRecorder
+        nativeRecorder = null
+        val f = nativeRecFile
+        nativeRecFile = null
+        if (rec == null || f == null) return // nothing recording — JS watchdog resets the UI
+        try {
+            // stop() can throw when nothing was captured (e.g. a 0-byte
+            // take): the file is still read below and the empty check
+            // turns it into an honest error instead of a silent clip.
+            try { rec.stop() } catch (_: Throwable) { }
+            try { rec.release() } catch (_: Throwable) { }
+            val bytes = f.readBytes()
+            if (bytes.isEmpty()) {
+                nativeRecError("NoAudioData", "empty recording")
+                return
+            }
+            val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+            jsNativeCallback(
+                "window.__nativeRecStopped && window.__nativeRecStopped(" +
+                    JSONObject.quote(b64) + ", \"audio/mp4\")")
+        } catch (e: Throwable) {
+            nativeRecError(e.javaClass.simpleName, e.message ?: "")
+        } finally {
+            try { f.delete() } catch (_: Throwable) { }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // Step 0: splash is optional — it must never be able to kill launch.
@@ -582,6 +690,78 @@ class MainActivity : AppCompatActivity() {
                     } catch (_: Throwable) { }
                 }
             }, "MuseClawClipboard")
+        } catch (_: Throwable) { }
+        // v1.2.3: native audio recorder (window.MuseClawRecorder). JS
+        // races this against WebView getUserMedia on one tap — first
+        // success wins, the loser is torn down silently. start/stop are
+        // async (results arrive via window.__nativeRec* callbacks);
+        // pause/resume answer synchronously so JS can keep its pause
+        // bookkeeping exact; cancel() stops a stray recorder silently
+        // (lost race / page reload). No toasts here ever.
+        try {
+            wv.addJavascriptInterface(object : Any() {
+                @JavascriptInterface
+                fun start() {
+                    // @JavascriptInterface runs on a bridge thread: hop
+                    // to the UI thread for MediaRecorder + callback order.
+                    runOnUiThread {
+                        try {
+                            val granted = try {
+                                ContextCompat.checkSelfPermission(
+                                    this@MainActivity, Manifest.permission.RECORD_AUDIO
+                                ) == PackageManager.PERMISSION_GRANTED
+                            } catch (_: Throwable) { false }
+                            if (granted) { startNativeRecording(); return@runOnUiThread }
+                            pendingNativeRecStart = true
+                            if (micDialogShowing) return@runOnUiThread
+                            micDialogShowing = true
+                            try {
+                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            } catch (_: Throwable) {
+                                micDialogShowing = false
+                                pendingNativeRecStart = false
+                                nativeRecError("NotAllowedError", "permission request failed")
+                            }
+                        } catch (e: Throwable) {
+                            nativeRecError(e.javaClass.simpleName, e.message ?: "")
+                        }
+                    }
+                }
+
+                @JavascriptInterface
+                fun stop() {
+                    runOnUiThread {
+                        try { stopNativeRecording() } catch (e: Throwable) {
+                            nativeRecError(e.javaClass.simpleName, e.message ?: "")
+                        }
+                    }
+                }
+
+                @JavascriptInterface
+                fun cancel() {
+                    runOnUiThread {
+                        try { stopNativeRecorderSilently() } catch (_: Throwable) { }
+                    }
+                }
+
+                @JavascriptInterface
+                fun pause(): Boolean {
+                    return try {
+                        val rec = nativeRecorder ?: return false
+                        rec.pause()
+                        true
+                    } catch (_: Throwable) { false }
+                }
+
+                @JavascriptInterface
+                fun resume(): Boolean {
+                    return try {
+                        val rec = nativeRecorder ?: return false
+                        rec.resume()
+                        true
+                    } catch (_: Throwable) { false }
+                }
+            }, "MuseClawRecorder")
         } catch (_: Throwable) { }
         try {
             CookieManager.getInstance().setAcceptCookie(true)

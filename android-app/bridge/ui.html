@@ -1036,7 +1036,10 @@ function uploadFile(file, caption, opts) {
    (MainActivity onPermissionRequest): when RECORD_AUDIO is already
    granted the native side grants silently — no dialog, no question. The
    dialog appears only when the permission is not granted, once; in a
-   desktop browser getUserMedia asks directly. */
+   desktop browser getUserMedia asks directly.
+   v1.2.3: one tap races BOTH capture paths (native MuseClawRecorder +
+   WebView getUserMedia); first success wins, silent switch, no error
+   toast even if both fail — the mic button state is the only signal. */
 const MIC_MAX_SEC = 120;
 let recState = null;
 let recPending = null;   // v1.2.2: a mic start awaiting the stream (tap-to-toggle: never cancelled)
@@ -1066,55 +1069,67 @@ function recEffectiveSec(st) {
   if (st.paused) paused += now - (st.pauseStartedAt || now);
   return Math.max(0, (now - st.startedAt - paused) / 1000);
 }
-async function micStart(e) {
-  if (e) e.preventDefault();
-  if (recState || recPending) return;
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { toast("التسجيل الصوتي مش متاح في المتصفح ده"); return; }
-  // v1.2.3: an insecure page rejects getUserMedia with SecurityError —
-  // name it distinctly instead of the generic toast.
-  if (window.isSecureContext === false) { toast("الصفحة مش في سياق آمن — الميكروفون محظور"); return; }
-  // v1.2.3: a track leaked by an earlier aborted start keeps the mic
-  // busy and the next getUserMedia fails NotReadableError — stop it first.
-  if (lastMicStream) { stopStreamTracks(lastMicStream); lastMicStream = null; }
-  recPending = true;
-  let stream;
-  let retried = false;
-  while (true) {
-    try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); break; }
-    catch (err) {
-      // v1.2.3: one retry on NotReadableError — a track released a moment
-      // ago can still hold the device for a few hundred ms. The native
-      // side grants silently (permission already granted), so no dialog.
-      if (err && err.name === "NotReadableError" && !retried) {
-        retried = true;
-        await new Promise(r => setTimeout(r, 500));
-        continue;
-      }
-      recPending = null;
-      const det = micErrDetail(err);
-      if (err && err.name === "NotAllowedError") toast("الميكروفون مرفوض — فعّله من إعدادات التطبيق (" + det + ")");
-      else if (err && err.name === "NotFoundError") toast("لا يوجد ميكروفون متاح على الجهاز (" + det + ")");
-      else toast("تعذّر الوصول للميكروفون — " + det);
-      return;
-    }
-  }
-  lastMicStream = stream;
-  // v1.2.3: a stream with no audio tracks records silence — fail loudly.
-  if (!stream.getAudioTracks || !stream.getAudioTracks().length) {
-    stopStreamTracks(stream); lastMicStream = null; recPending = null;
-    toast("الميكروفون لم يرجع صوتاً — لا توجد قنوات صوت (NoAudioTracks)");
+/* v1.2.3: ONE tap races BOTH capture paths — native Android recording
+   (window.MuseClawRecorder: MediaRecorder over the JS bridge) and WebView
+   getUserMedia — first success wins, the loser is torn down silently.
+   Why: WebView getUserMedia fails on this phone with NotReadableError
+   "Could not start audio source" even with the OS permission granted and
+   no other app holding the mic (no green mic dot ever) — the WebView
+   audio source itself cannot start there, while the native MediaRecorder
+   uses the same permission + MIC source through Android's own audio
+   framework. SILENT SWITCH (user instruction 2026-12-01): no error
+   toast anywhere in this path — a failed side is console-logged only;
+   if both fail, nothing starts and the mic button simply stays idle.
+   The button state (recording or not) is the only signal. */
+let micRace = null;   // v1.2.3: {id, winner, finished, webDone, nativeDone, webStream, nativeReady, timer}
+function micRaceLog(side, err) { try { console.warn("[mic] " + side + " path failed: " + micErrDetail(err)); } catch (_) {} }
+function micRaceSettle(race) {
+  if (!micRace || micRace !== race || race.finished) return;
+  if (race.winner) return;
+  // Prefer native when both are ready in the same turn; otherwise the
+  // first success wins (native is usually first — it is one binder call).
+  if (race.nativeReady) { micRaceWinNative(race); return; }
+  if (race.webStream) {
+    if (micRaceWinWeb(race)) return;
+    // Web won the stream but its MediaRecorder could not start: fall
+    // back to native if it already reported success, else wait for it;
+    // if native already failed too, abort silently.
+    if (race.nativeDone) micRaceAbort(race);
     return;
   }
-  // v1.2.2: tap-to-toggle — a tap is a START and is never cancelled by
-  // releasing the button or by the permission dialog appearing. The
-  // pending start always completes once the stream arrives.
+  if (race.webDone && race.nativeDone) micRaceAbort(race);
+}
+function micRaceAbort(race) {
+  // Both sides failed (or the watchdog fired with nothing ready): stop
+  // anything that started late, reset, and stay silent — the idle mic
+  // button is the only signal.
+  race.finished = true;
+  if (race.timer) { clearTimeout(race.timer); race.timer = null; }
+  if (race.webStream) { stopStreamTracks(race.webStream); race.webStream = null; }
+  if (race.nativeReady) { try { window.MuseClawRecorder.cancel(); } catch (_) {} }
+  if (micRace === race) micRace = null;
   recPending = null;
-  const mime = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus"].find(t => { try { return MediaRecorder.isTypeSupported(t); } catch (_) { return false; } }) || "";
-  let recorder;
-  try { recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined); }
-  catch (err) { stopStreamTracks(stream); lastMicStream = null; toast("تعذّر بدء التسجيل — " + micErrDetail(err)); return; }
-  const chunks = [];
-  recorder.ondataavailable = (ev) => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+}
+function micRaceNativeDone(race, ok, err) {
+  if (micRace !== race || race.finished) return;
+  race.nativeDone = true;
+  if (ok) race.nativeReady = true;
+  else if (err) micRaceLog("native", err);
+  micRaceSettle(race);
+}
+function micRaceWebDone(race, stream, err) {
+  if (micRace !== race || race.finished) return;
+  race.webDone = true;
+  if (err) micRaceLog("web", err);
+  else race.webStream = stream;
+  micRaceSettle(race);
+}
+function micRaceWinNative(race) {
+  race.finished = true; race.winner = "native";
+  if (race.timer) { clearTimeout(race.timer); race.timer = null; }
+  if (race.webStream) { stopStreamTracks(race.webStream); race.webStream = null; }
+  if (micRace === race) micRace = null;
+  recPending = null;
   const btn = $("#btn-mic"), timer = $("#rec-timer"), pauseBtn = $("#btn-rec-pause");
   btn.classList.add("recording");
   timer.style.display = "";
@@ -1126,30 +1141,149 @@ async function micStart(e) {
     timer.textContent = recTimerText(sec);
     if (sec >= MIC_MAX_SEC) micStop(true);
   }, 250);
-  recState = { recorder, chunks, stream, tick, startedAt, paused: false, pausedTotal: 0, pauseStartedAt: 0 };
+  recState = { native: true, tick, startedAt, paused: false, pausedTotal: 0, pauseStartedAt: 0, awaitingStop: false, pendingSend: false, stopDurSec: 0, stopTimer: null };
+}
+/* Web win: returns true once its MediaRecorder is actually recording;
+   false when construction/start throws (the race then falls back). */
+function micRaceWinWeb(race) {
+  const stream = race.webStream; race.webStream = null;
+  const mime = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus"].find(t => { try { return MediaRecorder.isTypeSupported(t); } catch (_) { return false; } }) || "";
+  let recorder;
+  try { recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined); }
+  catch (err) { micRaceLog("web", err); stopStreamTracks(stream); lastMicStream = null; return false; }
+  const chunks = [];
+  recorder.ondataavailable = (ev) => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+  const btn = $("#btn-mic"), timer = $("#rec-timer"), pauseBtn = $("#btn-rec-pause");
+  const startedAt = Date.now();
+  const tick = setInterval(() => {
+    const st = recState; if (!st) { clearInterval(tick); return; }
+    const sec = recEffectiveSec(st);
+    timer.textContent = recTimerText(sec);
+    if (sec >= MIC_MAX_SEC) micStop(true);
+  }, 250);
   try { recorder.start(250); }
   catch (err) {
-    // v1.2.3: a start() throw used to leave recState set + the stream open
-    // (poisoned next tap + busy mic) — clean up fully.
+    // A start() throw used to leave recState set + the stream open
+    // (poisoned next tap + busy mic) — clean up fully, race falls back.
+    micRaceLog("web", err);
     clearInterval(tick);
-    recState = null;
     stopStreamTracks(stream); lastMicStream = null;
-    btn.classList.remove("recording");
-    timer.style.display = "none";
-    if (pauseBtn) pauseBtn.style.display = "none";
-    toast("تعذّر بدء التسجيل — " + micErrDetail(err));
+    return false;
+  }
+  lastMicStream = stream;
+  race.finished = true; race.winner = "web";
+  if (race.timer) { clearTimeout(race.timer); race.timer = null; }
+  if (micRace === race) micRace = null;
+  recPending = null;
+  btn.classList.add("recording");
+  timer.style.display = "";
+  if (pauseBtn) { pauseBtn.style.display = ""; pauseBtn.textContent = "⏸"; pauseBtn.title = "إيقاف مؤقت"; }
+  recState = { recorder, chunks, stream, tick, startedAt, paused: false, pausedTotal: 0, pauseStartedAt: 0 };
+  return true;
+}
+/* Native callbacks (called by MainActivity via evaluateJavascript). */
+window.__nativeRecStarted = function () {
+  if (micRace) { micRaceNativeDone(micRace, true, null); return; }
+  // Stale: a recording started after its race ended (watchdog fired, or
+  // the web side won first) — stop it silently so no stray recorder
+  // holds the mic.
+  try { window.MuseClawRecorder.cancel(); } catch (_) {}
+};
+window.__nativeRecError = function (detail) {
+  if (micRace) { micRaceNativeDone(micRace, false, detail); return; }
+  try { console.warn("[mic] native error (no race): " + detail); } catch (_) {}
+};
+window.__nativeRecStopped = function (b64, mime) {
+  const st = recState;
+  if (!st || !st.native || !st.awaitingStop) return; // stale
+  st.awaitingStop = false;
+  if (st.stopTimer) { clearTimeout(st.stopTimer); st.stopTimer = null; }
+  const send = st.pendingSend, durSec = st.stopDurSec;
+  clearInterval(st.tick);
+  $("#btn-mic").classList.remove("recording");
+  $("#rec-timer").style.display = "none";
+  const pauseBtn = $("#btn-rec-pause"); if (pauseBtn) pauseBtn.style.display = "none";
+  recState = null;
+  let blob = null;
+  try {
+    const bin = atob(b64 || "");
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    blob = new Blob([bytes], { type: mime || "audio/mp4" });
+  } catch (_) { blob = null; }
+  if (!send || durSec < 1 || !blob || !blob.size) {
+    if (send && durSec >= 1) { /* empty native clip: silent discard */ }
+    else if (send) toast("التسجيل قصير جداً — سجّل أكتر من ثانية");
     return;
   }
+  enterReview(blob, durSec);
+};
+async function micStart(e) {
+  if (e) e.preventDefault();
+  if (recState || recPending || micRace) return;
+  // A tap is a START and is never cancelled by releasing the button or
+  // by the permission dialog appearing; the pending start always
+  // completes once a side wins. No error toast anywhere in this path.
+  const hasNative = !!(window.MuseClawRecorder && window.MuseClawRecorder.start);
+  const hasWeb = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+  if (!hasNative && !hasWeb) return;
+  if (window.isSecureContext === false) { try { console.warn("[mic] insecure context"); } catch (_) {} return; }
+  recPending = true;
+  const race = micRace = { id: Date.now() + "-" + Math.random(), winner: null, finished: false, webDone: false, nativeDone: false, webStream: null, nativeReady: false, timer: null };
+  // Watchdog: a side that never answers (broken bridge, hung prompt)
+  // must not leave the mic button stuck pending forever.
+  race.timer = setTimeout(() => { if (micRace === race) micRaceAbort(race); }, 10000);
+  // Native side (fire-and-forget; reports via __nativeRecStarted/Error).
+  if (hasNative) {
+    try { window.MuseClawRecorder.start(); }
+    catch (err) { micRaceNativeDone(race, false, err); }
+  } else { micRaceNativeDone(race, false, null); }
+  // Web side. A track leaked by an earlier aborted start keeps the mic
+  // busy and the next getUserMedia fails NotReadableError — stop it first.
+  if (hasWeb) {
+    if (lastMicStream) { stopStreamTracks(lastMicStream); lastMicStream = null; }
+    navigator.mediaDevices.getUserMedia({ audio: true }).then(stream => {
+      if (micRace !== race || race.finished) { stopStreamTracks(stream); return; }
+      if (!stream.getAudioTracks || !stream.getAudioTracks().length) {
+        stopStreamTracks(stream);
+        micRaceWebDone(race, null, "NoAudioTracks");
+        return;
+      }
+      micRaceWebDone(race, stream, null);
+    }).catch(err => { if (micRace === race) micRaceWebDone(race, null, err); });
+  } else { micRaceWebDone(race, null, null); }
 }
 function micStop(send) {
   if (!recState) return;
+  if (recState.awaitingStop) return; // native stop already in flight
   const st = recState; recState = null;
+  const durSec = recEffectiveSec(st);
+  if (st.native) {
+    // Native stop is async: the base64 clip arrives via
+    // __nativeRecStopped. Keep the state on `st` (recState is already
+    // null so a new tap cannot start mid-stop); the 5 s watchdog
+    // resets the UI silently if the native side never answers.
+    st.awaitingStop = true; st.pendingSend = !!send; st.stopDurSec = durSec;
+    recState = st;
+    st.stopTimer = setTimeout(() => {
+      if (recState === st && st.awaitingStop) {
+        try { window.MuseClawRecorder.cancel(); } catch (_) {}
+        clearInterval(st.tick);
+        $("#btn-mic").classList.remove("recording");
+        $("#rec-timer").style.display = "none";
+        const pb = $("#btn-rec-pause"); if (pb) pb.style.display = "none";
+        recState = null;
+      }
+    }, 5000);
+    try { window.MuseClawRecorder.stop(); }
+    catch (_) { /* stop() never started: the watchdog above resets */ }
+    return;
+  }
   clearInterval(st.tick);
   $("#btn-mic").classList.remove("recording");
   $("#rec-timer").style.display = "none";
   const pauseBtn = $("#btn-rec-pause");
   if (pauseBtn) pauseBtn.style.display = "none";
-  const durSec = recEffectiveSec(st);
   st.recorder.onstop = () => {
     stopStreamTracks(st.stream);
     if (lastMicStream === st.stream) lastMicStream = null;
@@ -1162,6 +1296,24 @@ function micStop(send) {
 function toggleRecPause() {
   const st = recState;
   if (!st) return;
+  if (st.native) {
+    // Native pause/resume answer synchronously; a false leaves the
+    // state untouched (recording continues) — silent either way.
+    try {
+      if (!st.paused) {
+        if (!window.MuseClawRecorder.pause()) return;
+        st.paused = true;
+        st.pauseStartedAt = Date.now();
+        const b = $("#btn-rec-pause"); if (b) { b.textContent = "▶"; b.title = "استئناف"; }
+      } else {
+        if (!window.MuseClawRecorder.resume()) return;
+        st.pausedTotal += Date.now() - (st.pauseStartedAt || Date.now());
+        st.paused = false;
+        const b = $("#btn-rec-pause"); if (b) { b.textContent = "⏸"; b.title = "إيقاف مؤقت"; }
+      }
+    } catch (_) { /* silent: recording continues */ }
+    return;
+  }
   try {
     if (st.recorder.state === "recording" && typeof st.recorder.pause === "function") {
       st.recorder.pause();
@@ -1201,7 +1353,8 @@ function enterReview(blob, durSec) {
 async function sendReview() {
   if (!reviewBlob) return;
   const blob = reviewBlob;
-  const file = new File([blob], "voice-note-" + Date.now() + ".webm", { type: blob.type });
+  const ext = (blob.type || "").indexOf("mp4") >= 0 ? "m4a" : "webm";
+  const file = new File([blob], "voice-note-" + Date.now() + "." + ext, { type: blob.type });
   reviewCleanup();
   try {
     const d = await uploadFile(file, "", { voiceNote: true });

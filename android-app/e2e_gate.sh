@@ -73,14 +73,20 @@ check "usage matches live OpenRouter state" bash -c "
   [ \"\$A\" = \"\$B\" ] && echo \"tunnel=\$A direct=\$B\""
 check "model catalog full (400+ models, 8+ free)" bash -c "curl -s -m 90 -H 'Authorization: Bearer $T' '$URL/api/usage' | python3 -c \"import json,sys; d=json.load(sys.stdin); ms=d.get('models',[]); assert len(ms)>=400; assert sum(1 for m in ms if str(m.get('id','')).endswith(':free'))>=8\""
 check "apply paid model refused via tunnel" bash -c "curl -s -m 30 -X POST -H 'Authorization: Bearer $T' -H 'Content-Type: application/json' -d '{\"primary\":\"openai/gpt-4o\",\"fallbacks\":[]}' '$URL/api/models/apply' | grep -q 'primary-not-free'"
-check "chat returns honest state (answer or quota_exceeded)" bash -c "curl -s -m 120 -X POST -H 'Authorization: Bearer $T' -H 'Content-Type: application/json' -d '{\"text\":\"gate ping\"}' '$URL/api/chat' | python3 -c \"import json,sys; d=json.load(sys.stdin); s=json.dumps(d); assert 'quota_exceeded' in s or (d.get('ok') and isinstance(d.get('message'), dict) and d['message'].get('text'))\""
+# dry_run (2026-12-01): the gate NEVER writes to the live chat — every
+# chat/upload/voice check below runs dry-run (verified end to end, zero
+# messages stored). The "gate ping" / gate_up.txt / gate_voice.mp3
+# messages in Mohamed's history all came from this gate before dry-run.
+check "chat returns honest state (answer or quota_exceeded)" bash -c "curl -s -m 120 -X POST -H 'Authorization: Bearer $T' -H 'Content-Type: application/json' -d '{\"text\":\"gate ping\",\"dry_run\":true}' '$URL/api/chat' | python3 -c \"import json,sys; d=json.load(sys.stdin); s=json.dumps(d); assert 'quota_exceeded' in s or (d.get('ok') and isinstance(d.get('message'), dict) and d['message'].get('text'))\""
 printf 'gate upload content' > /tmp/gate_up.txt
-check "upload via tunnel" bash -c "curl -s -m 90 -X POST -H 'Authorization: Bearer $T' -F 'file=@/tmp/gate_up.txt' '$URL/api/upload' | grep -q '\"ok\": true'"
+check "upload via tunnel (dry-run, no chat message)" bash -c "curl -s -m 90 -X POST -H 'Authorization: Bearer $T' -F 'file=@/tmp/gate_up.txt' -F 'dry_run=1' '$URL/api/upload' -o /tmp/gate_up_resp.json -w '%{http_code}' | grep -q '^200$' && grep -q '\"ok\": true' /tmp/gate_up_resp.json"
 NEW_URL=$(resolve_pointer 2>/dev/null)
 if [ -n "$NEW_URL" ] && [ "$NEW_URL" != "$URL" ]; then
   curl -s -m 10 -f "$NEW_URL/healthz" >/dev/null 2>&1 && URL="$NEW_URL"
 fi
-FID=$(curl -s -m 15 -H "Authorization: Bearer $T" "$URL/api/messages" | python3 -c "import json,sys; d=json.load(sys.stdin); print([m['file']['id'] for m in d['messages'] if m.get('kind')=='file'][-1])")
+# The file id comes from the dry-run upload response itself — a dry-run
+# upload records no chat message, so /api/messages has nothing to read.
+FID=$(python3 -c "import json; print(json.load(open('/tmp/gate_up_resp.json'))['file']['id'])")
 check "download round-trip via tunnel" bash -c "[ \"\$(curl -s -m 15 -H 'Authorization: Bearer $T' '$URL/api/file/$FID')\" = 'gate upload content' ]"
 # NOTE (2026-12-01, parent instruction — DO NOT re-add): the QR checks
 # were removed from this gate. The qr branch in server_control_executor.sh
@@ -237,9 +243,9 @@ check "vm screen in served UI (markers + 10 s control-gated refresh)" bash -c "c
 check "agent/voice bad file_id -> 404, no crash" bash -c "curl -s -m 60 -X POST -H 'Authorization: Bearer $T' -H 'Content-Type: application/json' -d '{\"file_id\":\"no-such-id\"}' '$URL/api/agent/voice' | grep -q 'file-not-found'"
 ffmpeg -y -v error -ss 5 -t 10 -i ~/workspace/tasak_videos/video65_narration_instinct.mp3 /tmp/gate_voice.mp3 2>/dev/null
 check "voice test clip prepared (10 s narration)" bash -c "[ -s /tmp/gate_voice.mp3 ]"
-check "voice clip upload with voice_note flag" bash -c "curl -s -m 90 -X POST -H 'Authorization: Bearer $T' -F 'file=@/tmp/gate_voice.mp3;type=audio/mpeg' -F 'voice_note=1' '$URL/api/upload' | grep -q '\"voice_note\": true'"
-VFID=$(curl -s -m 90 -X POST -H "Authorization: Bearer $T" -F "file=@/tmp/gate_voice.mp3;type=audio/mpeg" -F "voice_note=1" "$URL/api/upload" | python3 -c "import json,sys; print(json.load(sys.stdin)['file']['id'])")
-check "agent/voice real audio -> transcript + job_id" bash -c "curl -s -m 180 -X POST -H 'Authorization: Bearer $T' -H 'Content-Type: application/json' -d '{\"file_id\":\"$VFID\"}' '$URL/api/agent/voice' | python3 -c \"import json,sys; d=json.load(sys.stdin); assert d.get('ok') and d.get('job_id') and len((d.get('transcript') or '').strip())>5; open('/tmp/gate_voice_job.txt','w').write(d['job_id']); open('/tmp/gate_voice_transcript.txt','w').write(d.get('transcript') or '')\""
+check "voice clip upload with voice_note flag" bash -c "curl -s -m 90 -X POST -H 'Authorization: Bearer $T' -F 'file=@/tmp/gate_voice.mp3;type=audio/mpeg' -F 'voice_note=1' -F 'dry_run=1' '$URL/api/upload' | grep -q '\"voice_note\": true'"
+VFID=$(curl -s -m 90 -X POST -H "Authorization: Bearer $T" -F "file=@/tmp/gate_voice.mp3;type=audio/mpeg" -F "voice_note=1" -F "dry_run=1" "$URL/api/upload" | python3 -c "import json,sys; print(json.load(sys.stdin)['file']['id'])")
+check "agent/voice real audio -> transcript + job_id" bash -c "curl -s -m 180 -X POST -H 'Authorization: Bearer $T' -H 'Content-Type: application/json' -d '{\"file_id\":\"$VFID\",\"dry_run\":true}' '$URL/api/agent/voice' | python3 -c \"import json,sys; d=json.load(sys.stdin); assert d.get('ok') and d.get('job_id') and len((d.get('transcript') or '').strip())>5; open('/tmp/gate_voice_job.txt','w').write(d['job_id']); open('/tmp/gate_voice_transcript.txt','w').write(d.get('transcript') or '')\""
 # Retry-tolerant: the whisper call takes ~63 s through the public tunnel and
 # serveo sometimes drops the RESPONSE (the job itself starts fine) — so
 # reuse the job_id from the previous check when present, and only re-call
@@ -289,7 +295,7 @@ def read_file(p):
 jid = read_file("/tmp/gate_voice_job.txt")
 if not jid:
     for _ in range(3):
-        d = curl_json("POST", "/api/agent/voice", {"file_id": VFID}) or {}
+        d = curl_json("POST", "/api/agent/voice", {"file_id": VFID, "dry_run": True}) or {}
         jid = d.get("job_id") or ""
         if jid:
             break
@@ -512,5 +518,5 @@ check "served UI: paid models text matches the all-models chain rule" bash -c "g
 check "gateway up after model restore" bash -c "for i in 1 2 3 4 5 6 7 8 9 10 11 12; do curl -s -m 15 -H 'Authorization: Bearer $T' '$URL/api/status' | grep -q '\"gatewayUp\": true' && exit 0; sleep 10; done; exit 1"
 echo "----------------------------------------"
 echo "PASS=$PASS FAIL=$FAIL"
-rm -f /tmp/gate_up.txt /tmp/gate_reveal_ui.html /tmp/gate_vm.json /tmp/gate_vm_ui.html /tmp/gate_voice.mp3 /tmp/gate_voice_ui.html /tmp/gate_voice_job.txt /tmp/gate_voice_transcript.txt /tmp/gate_voice_poll.py /tmp/gate_model_search.mjs /tmp/gate_model_apply.py /tmp/gate_chain_apply.py /tmp/gate_model_orig.json /tmp/gate_oc_ui.html
+rm -f /tmp/gate_up.txt /tmp/gate_up_resp.json /tmp/gate_reveal_ui.html /tmp/gate_vm.json /tmp/gate_vm_ui.html /tmp/gate_voice.mp3 /tmp/gate_voice_ui.html /tmp/gate_voice_job.txt /tmp/gate_voice_transcript.txt /tmp/gate_voice_poll.py /tmp/gate_model_search.mjs /tmp/gate_model_apply.py /tmp/gate_chain_apply.py /tmp/gate_model_orig.json /tmp/gate_oc_ui.html
 [ "$FAIL" -eq 0 ]

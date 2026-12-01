@@ -2469,7 +2469,8 @@ def _run_agent_job(job):
                     job["status"] = "refused"
                     job["error"] = reason
                     job["reply"] = reason
-                add_message("assistant", "text", text=reason, model=job.get("model"))
+                if not job.get("dry_run"):
+                    add_message("assistant", "text", text=reason, model=job.get("model"))
                 return
             job["phase"] = "loop"
             history = load_messages()
@@ -2525,7 +2526,8 @@ def _run_agent_job(job):
                     with _AGENT_JOBS_LOCK:
                         job["status"] = "done"
                         job["reply"] = summary
-                    add_message("assistant", "text", text=summary, model=job.get("model"))
+                    if not job.get("dry_run"):
+                        add_message("assistant", "text", text=summary, model=job.get("model"))
                     _maybe_voice_reply(job, summary)
                     return
                 if err == "quota-exhausted-paid-unavailable":
@@ -2542,7 +2544,8 @@ def _run_agent_job(job):
                     job["status"] = "error"
                     job["error"] = reply
                     job["reply"] = reply
-                add_message("assistant", "text", text=reply, model=job.get("model"))
+                if not job.get("dry_run"):
+                    add_message("assistant", "text", text=reply, model=job.get("model"))
                 return
             consec_fail = 0
             calls = msg.get("tool_calls") or []
@@ -2552,7 +2555,8 @@ def _run_agent_job(job):
                 with _AGENT_JOBS_LOCK:
                     job["status"] = "done"
                     job["reply"] = reply
-                add_message("assistant", "text", text=reply, model=job.get("model"))
+                if not job.get("dry_run"):
+                    add_message("assistant", "text", text=reply, model=job.get("model"))
                 _maybe_voice_reply(job, reply)
                 return
             messages.append({"role": "assistant", "content": content or None,
@@ -2594,7 +2598,8 @@ def _run_agent_job(job):
         with _AGENT_JOBS_LOCK:
             job["status"] = "done"
             job["reply"] = reply
-        add_message("assistant", "text", text=reply, model=job.get("model"))
+        if not job.get("dry_run"):
+            add_message("assistant", "text", text=reply, model=job.get("model"))
         _maybe_voice_reply(job, reply)
     except Exception as exc:  # noqa: BLE001
         with _AGENT_JOBS_LOCK:
@@ -2602,14 +2607,15 @@ def _run_agent_job(job):
             job["error"] = f"{type(exc).__name__}: {exc}"
             job["reply"] = "حصل خطأ غير متوقع أثناء تنفيذ المهمة — جرّب تاني."
         try:
-            add_message("assistant", "text", text=job["reply"], model=job.get("model"))
+            if not job.get("dry_run"):
+                add_message("assistant", "text", text=job["reply"], model=job.get("model"))
         except Exception:
             pass
     finally:
         _save_job(job)
 
 
-def start_agent_job(text, file_id=None, voice_reply=False):
+def start_agent_job(text, file_id=None, voice_reply=False, dry_run=False):
     job_id = secrets.token_hex(8)
     job = {"id": job_id, "text": text, "file_id": file_id,
            "status": "running", "phase": "start", "steps": [],
@@ -2617,11 +2623,16 @@ def start_agent_job(text, file_id=None, voice_reply=False):
            "quota_remaining": None, "pending_action": None,
            "warnings": [], "error": "", "messages": None,
            "voice_reply": bool(voice_reply),
+           "dry_run": bool(dry_run),
            "created_at": time.time()}
     with _AGENT_JOBS_LOCK:
         _AGENT_JOBS[job_id] = job
     _save_job(job)
-    add_message("user", "text", text=text)
+    # dry_run (gate isolation, 2026-12-01): the job still runs (local
+    # transcription, preflight, terminal state) but posts NOTHING to the
+    # live chat — neither the user text nor any reply.
+    if not dry_run:
+        add_message("user", "text", text=text)
     threading.Thread(target=_run_agent_job, args=(job,), daemon=True).start()
     return job_id
 
@@ -3000,6 +3011,8 @@ def _maybe_voice_reply(job, reply):
     synthesis runs in a background thread and the bubble lands when ready.
     Error/quota replies are text-only (nothing to voice)."""
     if not job.get("voice_reply"):
+        return
+    if job.get("dry_run"):
         return
     text = (reply or "").strip()
     if not text or "انتهت الحصة" in text or "تعذّر" in text:
@@ -4155,21 +4168,34 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "error": "empty-text"}, status=400)
                 return
             text = str(payload["text"]).strip()
-            add_message("user", "text", text=text)
+            # dry_run (gate isolation, 2026-12-01): verify the endpoint
+            # end to end (auth, quota honesty, response shape) WITHOUT
+            # writing anything to the live chat — gate traffic must never
+            # appear in Mohamed's history again.
+            dry_run = bool(payload.get("dry_run"))
+            if not dry_run:
+                add_message("user", "text", text=text)
             result = do_chat(text)
             if result["status"] == "ok":
-                msg = add_message("assistant", "text", text=result["reply"], model=result["model"])
+                if dry_run:
+                    msg = {"id": "dry-run",
+                           "ts": now_utc().isoformat().replace("+00:00", "Z"),
+                           "role": "assistant", "kind": "text",
+                           "text": result["reply"], "model": result["model"]}
+                else:
+                    msg = add_message("assistant", "text", text=result["reply"], model=result["model"])
                 self._send_json({"ok": True, "message": msg, "model": result["model"]})
             else:
-                add_message(
-                    "assistant",
-                    "text",
-                    text="⚠️ " + (
-                        "انتهت حصة النماذج المجانية اليوم — ترجع ٢:٠٠ الفجر."
-                        if result["status"] == "quota_exceeded"
-                        else "تعذّر الوصول للنموذج الآن — جرّب تاني بعد شوية."
-                    ),
-                )
+                if not dry_run:
+                    add_message(
+                        "assistant",
+                        "text",
+                        text="⚠️ " + (
+                            "انتهت حصة النماذج المجانية اليوم — ترجع ٢:٠٠ الفجر."
+                            if result["status"] == "quota_exceeded"
+                            else "تعذّر الوصول للنموذج الآن — جرّب تاني بعد شوية."
+                        ),
+                    )
                 self._send_json(
                     {
                         "ok": False,
@@ -4212,7 +4238,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "error": "transcribe-failed",
                                  "detail": text}, status=502)
                 return
-            job_id = start_agent_job(text, file_id, voice_reply=True)
+            job_id = start_agent_job(text, file_id, voice_reply=True,
+                                     dry_run=bool((payload or {}).get("dry_run")))
             self._send_json({"ok": True, "job_id": job_id, "transcript": text})
         elif path == "/api/agent/confirm":
             payload = self._read_json()
@@ -4631,6 +4658,12 @@ class Handler(BaseHTTPRequestHandler):
             # A recorded voice note (mic button) renders as a WhatsApp-style
             # voice bubble (audio only), not a generic file chip.
             public_meta["voice_note"] = True
+        # dry_run (gate isolation, 2026-12-01): store the file so the
+        # download round-trip check still works, but record NO chat
+        # message — gate uploads must never appear in the live chat.
+        if fields.get("dry_run") == "1":
+            self._send_json({"ok": True, "file": public_meta})
+            return
         msg = add_message("user", "file", text=caption, file_meta=public_meta)
         self._send_json({"ok": True, "message": msg, "file": public_meta})
 
