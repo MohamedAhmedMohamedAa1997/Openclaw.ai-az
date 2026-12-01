@@ -140,6 +140,9 @@ This is not an install failure.
 ## GitHub
 
 Audit, report, batch logs, and `bridge/skills_tools.py` pushed to
-`MohamedAhmedMohamedAa1997/Openclaw.ai-az` (see push log; blob SHAs verified
-against local `git hash-object`). No secrets, tokens, or credential files
-pushed.
+`MohamedAhmedMohamedAa1997/Openclaw.ai-az`, commit
+`86bdd15231aa4fc4a871d646e3ea3027ecbb1453` (push log:
+`~/workspace/android-app/skills_push.log`). All 6 blob SHAs verified
+byte-identical to local `git hash-object` (audit 543fcf29…, report
+9a717ec4…, batchA f9599192…, batchB 7dd9ecf2…, batchC 3a8f7801…,
+skills_tools.py 577fdac8…). No secrets, tokens, or credential files pushed.
