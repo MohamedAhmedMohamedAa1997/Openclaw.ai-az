@@ -180,6 +180,25 @@ def do_state() -> None:
         }
     except Exception:
         key = None
+    # Paid balance (user order 2026-12-01 — the app unlocks paid models
+    # from the account's REAL balance): GET /v1/credits with the same
+    # bearer. Unknown on any failure — the UI then stays permissive and
+    # the server's 402 backstop protects a zero balance.
+    paid_balance = None
+    try:
+        cred = get_json(
+            OR_API + "/credits",
+            {"Authorization": f"Bearer {bearer}"},
+        ).get("data") or {}
+        total = cred.get("total_credits")
+        used = cred.get("total_usage")
+        if total is not None and used is not None:
+            paid_balance = round(float(total) - float(used), 4)
+    except Exception:
+        paid_balance = None
+    if key is not None:
+        key["paidBalance"] = paid_balance
+        key["paidBalanceKnown"] = paid_balance is not None
     models = [shape_model(m) for m in fetch_models() if m.get("id")]
     primary, fallbacks = read_current(load_config())
     print(
@@ -202,9 +221,6 @@ def do_apply() -> None:
         return
     primary = str(payload.get("primary") or "")
     fallbacks = [str(f) for f in (payload.get("fallbacks") or [])]
-    catalog = fetch_models()
-    known = {str(m.get("id")) for m in catalog}
-
     # Paid models (user order 2026-12-01 — he topped up his own
     # OpenRouter account and asked for paid models to be usable):
     # the PRIMARY may be paid when he chooses it explicitly, and
@@ -213,12 +229,11 @@ def do_apply() -> None:
     # balance it fails with 402 and the chain moves on. The server
     # itself never buys or tops up. The allow_paid_fallbacks flag
     # (all-models auto-switch chain) still lifts the 32-cap.
+    # Any non-empty primary is accepted — the app only offers real
+    # catalog ids, and an invalid id fails over to the fallbacks.
     allow_paid = bool(payload.get("allow_paid_fallbacks"))
     if not primary:
         print(json.dumps({"ok": False, "error": "primary-missing"}))
-        return
-    if known and primary not in known:
-        print(json.dumps({"ok": False, "error": "primary-unknown"}))
         return
     cap = 1000 if allow_paid else 32
     clean: list[str] = []

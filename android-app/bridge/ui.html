@@ -1503,6 +1503,9 @@ async function loadUsage() {
   try {
     const d = await api("/api/usage");
     usage = d; lastUsageAt = Date.now(); models = d.models || []; counts = d.usageCounts || {};
+    const uk = (d && d.key) || {};
+    paidBalance = (uk.paidBalance == null ? null : Number(uk.paidBalance));
+    paidBalanceKnown = !!uk.paidBalanceKnown;
     currentPrimary = d.currentPrimary; currentFallbacks = d.currentFallbacks || [];
     renderUsage(); renderModelSummary(); loadAccount();
   } catch (e) { /* silent; retry next poll */ }
@@ -1515,6 +1518,13 @@ async function loadUsage() {
    same data openrouter.ai/models is built from. No account name, email,
    or model list is baked into this page anywhere. */
 let account = null, lastAccountAt = 0;
+let paidBalance = null, paidBalanceKnown = false;
+/* Paid models follow the account's REAL balance (user order 2026-12-01):
+   unlocked when the account holds paid balance; locked with an honest
+   note when the balance is KNOWN to be zero. Unknown balance (credits
+   fetch failed) stays permissive — the server's 402 backstop protects
+   a zero balance, so a glitch never re-locks his models. */
+function canUsePaid() { return !paidBalanceKnown || (paidBalance != null && paidBalance > 0); }
 let fullModels = null, fullModelsMeta = null;
 function fmtNum(n) {
   if (n == null || n === "—") return "—";
@@ -1536,6 +1546,10 @@ function renderAccount() {
   const a = account;
   const src = a.source === "app" ? "مفتاح التطبيق" : "مفتاح السيرفر";
   const plan = a.isFreeTier ? "مجاني" : "مدفوع";
+  const uk = (typeof usage !== "undefined" && usage && usage.key) || {};
+  const balKnown = paidBalanceKnown || !!uk.paidBalanceKnown;
+  const bal = paidBalanceKnown ? paidBalance : uk.paidBalance;
+  const balTxt = balKnown ? "$" + Number(bal).toFixed(2) : "—";
   const lim = a.limit == null ? "بلا حد" : fmtNum(a.limit);
   const rl = a.rateLimit || {};
   const rlTxt = (rl.requests == null || rl.requests < 0) ? "بلا حد" : `${fmtNum(rl.requests)} طلب / ${rl.interval || ""}`;
@@ -1546,6 +1560,7 @@ function renderAccount() {
     `<div class="kv"><span class="k">الخطة</span><span class="v">${plan}</span></div>` +
     `<div class="kv"><span class="k">الاستخدام الكلي</span><span class="v">${fmtNum(a.usage ?? "—")} / ${lim}</span></div>` +
     `<div class="kv"><span class="k">الحصة اليومية المجانية</span><span class="v">${a.freeDailyUsed ?? "—"} من ${a.freeDailyLimit ?? "—"} — الباقي ${a.freeDailyRemaining ?? "—"}</span></div>` +
+    `<div class="kv"><span class="k">الرصيد المدفوع</span><span class="v">${balTxt}</span></div>` +
     `<div class="kv"><span class="k">حد الطلبات</span><span class="v">${rlTxt}</span></div>`;
 }
 async function loadFullModels() {
@@ -1605,6 +1620,8 @@ function modelRowHtml(m, isFree) {
   const used = counts[m.id]?.attempts || 0;
   const cur = m.id === currentPrimary ? ` <span class="pill">الحالي</span>` : "";
   if (isFree) return `<div class="model-row"><div class="mi"><div class="mn">${esc(m.name || m.id)}${cur}</div><div class="ms">${esc(m.id)}</div>${modelDetails(m)}</div><span class="use">${used} طلب</span><button class="btn ghost" data-use="${esc(m.id)}">استخدمه دلوقتي</button></div>`;
+  if (String(m.id).endsWith(":batch")) return `<div class="model-row"><div class="mi"><div class="mn">${esc(m.name || m.id)}</div><div class="ms">${esc(m.id)}</div>${modelDetails(m)}</div><span class="lock">🔒 باتش فقط — مش للمحادثة</span></div>`;
+  if (!canUsePaid()) return `<div class="model-row"><div class="mi"><div class="mn">${esc(m.name || m.id)}</div><div class="ms">${esc(m.id)}</div>${modelDetails(m)}</div><span class="lock">🔒 مدفوع — اشحن رصيد</span></div>`;
   return `<div class="model-row"><div class="mi"><div class="mn">${esc(m.name || m.id)} <span class="pill">مدفوع</span>${cur}</div><div class="ms">${esc(m.id)}</div>${modelDetails(m)}</div><span class="use">${used} طلب</span><button class="btn ghost" data-use="${esc(m.id)}">استخدمه دلوقتي</button></div>`;
 }
 function bindModelUseButtons() {
@@ -1629,7 +1646,7 @@ function renderModelRows() {
   let html = "";
   for (const m of free) html += modelRowHtml(m, true);
   if (paid.length) {
-    html += `<div class="muted mt12">موديلات مدفوعة (${paid.length}) — اختيارها بيستهلك من رصيدك المدفوع:</div>`;
+    html += `<div class="muted mt12">موديلات مدفوعة (${paid.length}) — ${canUsePaid() ? "اختيارها بيستهلك من رصيدك المدفوع" : "مقفولة — مفيش رصيد مدفوع في الحساب، اشحن من OpenRouter عشان تستخدمها"}:</div>`;
     for (const m of paid) html += modelRowHtml(m, false);
   }
   if (!free.length && !paid.length) html = `<div class="empty">مفيش موديلات مطابقة لـ «${esc(q)}» — امسح البحث عشان ترجع القايمة كاملة.</div>`;
