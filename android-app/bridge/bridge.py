@@ -152,7 +152,7 @@ MODELS_CACHE_TTL = 6 * 3600       # background re-fetch cadence (new models
 MODELS_STALE_OPEN = 3600          # screen-open refresh threshold (1 h)
 ACCOUNT_CACHE_TTL = 300           # account-info cache (seconds)
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB per file
-CHAT_TRY_MODELS = 6          # max free models tried per chat request
+CHAT_TRY_MODELS = 20         # max models tried per chat request (free + first paid)
 CHAT_MODEL_TIMEOUT = 90      # seconds per model attempt
 CHAT_MAX_TOKENS = 600
 
@@ -426,17 +426,51 @@ def _terminal_secret_values() -> list:
     return vals
 
 
+# Terminal session (v1.2.0): the working directory persists across commands
+# (bare `cd` changes it; anything else runs inside it). A bridge restart
+# resets it to ~/workspace. Env vars do NOT persist — each command is still
+# a fresh bash; a full interactive PTY is out of scope for this endpoint.
+_TERM_CWD = HOME / "workspace"
+_TERM_BIN = BASE / "bin"  # `claw` server-control helper lives here
+_CD_RE = re.compile(r"^\s*cd(?:\s+([^|;&\n]+?))?\s*$")
+
+
 def run_terminal(command: str) -> dict:
-    """Run one bash command (30 s cap). The command and the raw output are
-    never logged; secret values are masked in the returned output."""
+    """Run one bash command (30 s cap) in the persistent terminal cwd. The
+    command and the raw output are never logged; secret values are masked
+    in the returned output. Returns the cwd so the UI can show it."""
+    global _TERM_CWD
     for pat in _TERMINAL_DENY_RE:
         if pat.search(command):
-            return {"ok": False, "error": _TERMINAL_DENY_MSG}
-    rc, out, err = run(["/bin/bash", "-c", command], timeout=30)
+            return {"ok": False, "error": _TERMINAL_DENY_MSG, "cwd": str(_TERM_CWD)}
+    m = _CD_RE.match(command)
+    if m:
+        target = (m.group(1) or "").strip()
+        if not target:
+            dest = HOME
+        elif target == "-":
+            dest = _TERM_CWD
+        else:
+            dest = Path(os.path.expanduser(target))
+            if not dest.is_absolute():
+                dest = _TERM_CWD / dest
+        try:
+            dest = dest.resolve(strict=True)
+        except Exception:
+            return {"ok": False, "error": f"لا يوجد مجلد: {target}", "cwd": str(_TERM_CWD)}
+        if not dest.is_dir():
+            return {"ok": False, "error": f"مش مجلد: {target}", "cwd": str(_TERM_CWD)}
+        _TERM_CWD = dest
+        return {"ok": True, "output": "", "exit_code": 0, "cwd": str(_TERM_CWD)}
+    env = dict(os.environ)
+    env["PATH"] = str(_TERM_BIN) + ":" + env.get("PATH", "")
+    rc, out, err = run(["/bin/bash", "-c", command], timeout=30,
+                       cwd=str(_TERM_CWD), env=env)
     if rc == -1:
         if err == "timeout":
-            return {"ok": False, "error": "انتهت المهلة — الأمر أخذ أكثر من 30 ثانية."}
-        return {"ok": False, "error": "تعذّر تنفيذ الأمر."}
+            return {"ok": False, "error": "انتهت المهلة — الأمر أخذ أكثر من 30 ثانية.",
+                    "cwd": str(_TERM_CWD)}
+        return {"ok": False, "error": "تعذّر تنفيذ الأمر.", "cwd": str(_TERM_CWD)}
     text = (out or "") + (err or "")
     if len(text) > 65536:
         text = text[:65536] + "\n… (تم اقتطاع الناتج)"
@@ -444,7 +478,7 @@ def run_terminal(command: str) -> dict:
         if v:
             text = text.replace(v, "[مخفي]")
     text = redact(text)
-    return {"ok": True, "output": text, "exit_code": rc}
+    return {"ok": True, "output": text, "exit_code": rc, "cwd": str(_TERM_CWD)}
 
 
 # ---------------------------------------------------------------- utils ----
@@ -461,7 +495,7 @@ def next_quota_reset() -> str:
     return reset.isoformat().replace("+00:00", "Z")
 
 
-def run(cmd, timeout=30, input_text=None):
+def run(cmd, timeout=30, input_text=None, cwd=None, env=None):
     """Run a command; return (returncode, stdout, stderr). Never raises."""
     try:
         proc = subprocess.run(
@@ -470,6 +504,8 @@ def run(cmd, timeout=30, input_text=None):
             capture_output=True,
             text=True,
             timeout=timeout,
+            cwd=cwd,
+            env=env,
         )
         return proc.returncode, proc.stdout or "", proc.stderr or ""
     except subprocess.TimeoutExpired:
@@ -803,6 +839,32 @@ def chat_order(state: dict) -> list:
     return ordered
 
 
+def all_models_order(state: dict) -> list:
+    """Full auto-switch chain (v1.2.0): every FREE model first (chat_order),
+    then every PAID model in live-catalog order. Paid models are only
+    TRIED, never paid for: with $0 paid balance they answer 402 and the
+    chain moves on. No billing, top-up or purchase call exists anywhere —
+    a paid model can only answer if the account already holds paid balance.
+    The source is the LIVE catalog in state (disk cache is only the
+    unreachable-fallback); manual selection stays free-only (apply guard)."""
+    ordered = chat_order(state)
+    seen = set(ordered)
+    paid = [m["id"] for m in state.get("models", [])
+            if isinstance(m.get("id"), str) and not m["id"].endswith(":free")
+            and m["id"] not in seen]
+    return ordered + paid
+
+
+def agent_chain(state: dict) -> list:
+    """Agent try order: the verified tool-calling free models first, then
+    the rest of the auto-switch chain (remaining free, then paid)."""
+    ordered = list(AGENT_MODELS)
+    for m in all_models_order(state):
+        if m not in ordered:
+            ordered.append(m)
+    return ordered
+
+
 # ------------------------------------------------- openrouter app key -----
 # The user can enter his own OpenRouter API key in the app (Settings tab).
 # Flow: the key is validated live against OpenRouter, stored write-only in
@@ -954,17 +1016,26 @@ def proxy_chat(model: str, messages: list):
 
 
 def do_chat(user_text: str):
-    """Try free models least-used-first. Returns a result dict (never raises)."""
+    """Auto-switch chain: every free model first (least-used-first), then
+    every paid model. A paid model is only TRIED — with $0 paid balance it
+    402s and the chain moves on; nothing is ever bought or topped up.
+    Returns a result dict (never raises); on success "model" is the model
+    that actually answered, and "detail" says what was tried."""
     state = openrouter_state()
     key = state.get("key") or {}
     remaining = key.get("freeDailyRemaining")
-    if remaining is not None and int(remaining) <= 0:
+    chain = all_models_order(state)
+    free_out = remaining is not None and int(remaining) <= 0
+    if free_out:
+        # Free models cannot answer by definition — start at the paid part.
+        chain = [m for m in chain if not m.endswith(":free")]
+    if not chain:
         return {
             "status": "quota_exceeded",
             "reply": "",
             "model": None,
             "resetAt": next_quota_reset(),
-            "detail": "free daily quota exhausted",
+            "detail": "free daily quota exhausted; no paid models in catalog",
         }
     history = load_messages()
     context_lines = []
@@ -986,8 +1057,9 @@ def do_chat(user_text: str):
         )
     messages.append({"role": "user", "content": user_text})
     saw_429 = False
+    paid_402 = 0
     last_error = ""
-    for model in chat_order(state)[:CHAT_TRY_MODELS]:
+    for model in chain[:CHAT_TRY_MODELS]:
         status, text = proxy_chat(model, messages)
         if status == 200 and text:
             record_bridge_usage(model, True)
@@ -996,8 +1068,23 @@ def do_chat(user_text: str):
             saw_429 = True
             record_bridge_usage(model, False)
             continue
+        if status == 402:
+            # Paid model, no paid balance — skip, never a purchase.
+            paid_402 += 1
+            last_error = f"{model}: HTTP 402 (no paid balance)"
+            record_bridge_usage(model, False)
+            continue
         last_error = f"{model}: HTTP {status}"
         record_bridge_usage(model, False)
+    if free_out and paid_402:
+        return {
+            "status": "quota_exceeded",
+            "reply": "",
+            "model": None,
+            "resetAt": next_quota_reset(),
+            "detail": (f"free quota exhausted; tried {paid_402} paid model(s) — "
+                       f"all 402 (no paid balance). {last_error}"),
+        }
     if saw_429 or "429" in last_error:
         return {
             "status": "quota_exceeded",
@@ -1031,6 +1118,7 @@ AGENT_MODELS = [
 AGENT_MAX_TOKENS = 1000
 AGENT_MAX_STEPS = 6        # max tool calls by the main agent per request
 AGENT_MAX_CALLS = 12       # max total model calls per request (main+subs+review)
+AGENT_TRY_PER_CALL = 4     # fresh chain models tried per agent model call
 SUBAGENT_MAX_STEPS = 4
 MAX_SUBAGENTS = 3
 MAX_REVISIONS = 2
@@ -1907,7 +1995,76 @@ def _tool_send_narration_box(args):
 
 # ------------------------------------------------------- job engine ------
 _AGENT_JOBS = {}
-_AGENT_JOBS_LOCK = threading.Lock()
+_AGENT_JOBS_LOCK = threading.RLock()  # RLock: _save_job() re-enters it from
+# _job_step() / _run_agent_job() which already hold it.
+_JOBS_DIR = DATA / "agent" / "jobs"
+_JOB_TERMINAL = ("done", "error", "refused")
+_JOB_INTERRUPTED_ERROR = "انقطع الاتصال بالسيرفر أثناء التنفيذ — حاول تاني."
+
+
+def _save_job(job):
+    """Persist one job to disk (atomic replace). Never raises — a failed
+    write must never break the job itself. Called on creation, on every
+    step, and when the run finishes, so a bridge restart never loses a
+    job the app is polling (v1.2.0 root fix: an in-memory-only job came
+    back as job-not-found after a restart and the poll spun forever)."""
+    try:
+        _JOBS_DIR.mkdir(parents=True, exist_ok=True)
+        with _AGENT_JOBS_LOCK:
+            snap = dict(job)
+            snap["steps"] = list(job.get("steps") or [])
+            snap["warnings"] = list(job.get("warnings") or [])
+            snap["messages"] = list(job.get("messages") or [])
+        tmp = _JOBS_DIR / (str(job["id"]) + ".json.tmp")
+        tmp.write_text(json.dumps(snap, ensure_ascii=False, default=str),
+                       encoding="utf-8")
+        os.replace(tmp, _JOBS_DIR / (str(job["id"]) + ".json"))
+    except Exception:
+        pass
+
+
+def _load_job_file(job_id):
+    """Load one persisted job from disk (or None)."""
+    try:
+        data = json.loads((_JOBS_DIR / (str(job_id) + ".json")).read_text(
+            encoding="utf-8"))
+        if isinstance(data, dict) and data.get("id") == str(job_id):
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def _load_jobs():
+    """Restore persisted jobs at bridge startup. A job that was still
+    running when the bridge died can never finish — mark it error with a
+    clear message so the app's poll sees a terminal state instead of
+    spinning forever. Keeps only the newest 50 job files."""
+    try:
+        _JOBS_DIR.mkdir(parents=True, exist_ok=True)
+        files = sorted(_JOBS_DIR.glob("*.json"),
+                       key=lambda p: p.stat().st_mtime)
+        for p in files[:-50]:
+            try:
+                p.unlink()
+            except Exception:
+                pass
+        with _AGENT_JOBS_LOCK:
+            for p in files[-50:]:
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if not isinstance(data, dict) or not data.get("id"):
+                    continue
+                if data.get("status") not in _JOB_TERMINAL:
+                    data["status"] = "error"
+                    data["error"] = _JOB_INTERRUPTED_ERROR
+                    data["pending_action"] = None
+                    _save_job(data)
+                _AGENT_JOBS[data["id"]] = data
+    except Exception:
+        pass
 
 
 def _job_view(job):
@@ -1931,11 +2088,16 @@ def _job_step(job, kind, label, status="done", detail=""):
                       "detail": _clip(str(detail or ""), 300),
                       "at": now_utc().strftime("%H:%M:%S")})
         job["steps"] = steps[-40:]
+    _save_job(job)
 
 
 def _agent_model_call(job, messages, tools=None):
-    """One model call with budget + quota guards. Tries AGENT_MODELS in
-    order (max 2 per call). Returns (model, message_dict) or (None, err)."""
+    """One model call with budget + quota guards. Walks the full auto-switch
+    chain (verified free first, then remaining free, then paid) — up to
+    AGENT_TRY_PER_CALL fresh models per call, skipping models already tried
+    in this job so the chain advances across steps. 429/402/0/5xx are
+    skipped (402 = paid model, no paid balance — never a purchase); other
+    4xx stop the walk. Returns (model, message_dict) or (None, err)."""
     with _AGENT_JOBS_LOCK:
         used = job.get("requests_used", 0)
     if used >= AGENT_MAX_CALLS:
@@ -1943,28 +2105,67 @@ def _agent_model_call(job, messages, tools=None):
     remaining = _agent_quota_remaining()
     with _AGENT_JOBS_LOCK:
         job["quota_remaining"] = remaining
+    state = openrouter_state()
+    chain = agent_chain(state)
+    with _AGENT_JOBS_LOCK:
+        tried = set(job.get("models_tried") or [])
+    fresh = [m for m in chain if m not in tried]
     if remaining is not None and remaining <= 0:
-        return None, {"_error": "quota-exhausted"}
+        # Free models cannot answer — start at the paid part.
+        fresh = [m for m in fresh if not m.endswith(":free")]
+    if not fresh:
+        paid_tried = any(not m.endswith(":free") for m in tried)
+        return None, {"_error": ("quota-exhausted-paid-unavailable"
+                                 if paid_tried else "quota-exhausted")}
     last_err = ""
-    for model in AGENT_MODELS[:2]:
+    saw_429 = False
+    paid_402 = 0
+    tried_now = 0
+    for model in fresh:
+        if tried_now >= AGENT_TRY_PER_CALL:
+            break
         with _AGENT_JOBS_LOCK:
             if job.get("requests_used", 0) >= AGENT_MAX_CALLS:
                 return None, {"_error": "budget-exhausted"}
+        if not model.endswith(":free") and not job.get("paid_tried_warned"):
+            with _AGENT_JOBS_LOCK:
+                job.setdefault("warnings", []).append(
+                    "الموديلات المجانية خلصت — بجرّب المدفوعة كمان (من غير أي دفع).")
+                job["paid_tried_warned"] = True
         status, msg, _usage = proxy_agent_chat(model, messages, tools)
         with _AGENT_JOBS_LOCK:
             job["requests_used"] = job.get("requests_used", 0) + 1
+            tried.add(model)
+            job["models_tried"] = sorted(tried)
+        tried_now += 1
         if status == 200 and msg and not msg.get("_error"):
             with _AGENT_JOBS_LOCK:
                 job["model"] = model
             return model, msg
         last_err = f"{model}: HTTP {status} {str(msg.get('_error', ''))[:120]}"
         if status == 429:
+            saw_429 = True
             with _AGENT_JOBS_LOCK:
                 job.setdefault("warnings", []).append("الحصة بتخلص بسرعة — بدلت الموديل.")
             continue
-        if status in (0, 500, 502, 503):
+        if status in (0, 402, 500, 502, 503):
+            if status == 402:
+                paid_402 += 1
             continue
         break
+    # Chain outcome accumulates across calls in the same job: the free side
+    # is exhausted (quota out, or free models all 429) AND paid models all
+    # 402 means nothing can answer right now. Note remaining<=0 skips free
+    # attempts entirely (they cannot answer), so it counts as free-side
+    # exhaustion on its own.
+    if (remaining is not None and remaining <= 0) or saw_429:
+        with _AGENT_JOBS_LOCK:
+            job["chain_saw_429"] = True
+    if paid_402:
+        with _AGENT_JOBS_LOCK:
+            job["chain_paid_402"] = job.get("chain_paid_402", 0) + paid_402
+    if job.get("chain_saw_429") and job.get("chain_paid_402"):
+        return None, {"_error": "quota-exhausted-paid-unavailable"}
     return None, {"_error": last_err or "all-models-failed"}
 
 
@@ -2222,11 +2423,25 @@ def _agent_preflight(job):
     remaining = _agent_quota_remaining()
     with _AGENT_JOBS_LOCK:
         job["quota_remaining"] = remaining
-    _job_step(job, "preflight", "بيتأكد من الكوتة الأول...", "done",
-              f"المتبقي اليوم: {remaining if remaining is not None else 'غير معروف'} طلبًا.")
     if remaining is not None and remaining <= 2:
-        return False, (f"الحصة المجانية شبه منتهية — متبقي {remaining} فقط. "
-                       "استنى تجديدها ٢:٠٠ الفجر أو قلل الطلب.")
+        # Free quota (nearly) out. The auto-switch chain can still try paid
+        # models (402 with $0 balance = skip, never a purchase), so refuse
+        # fast ONLY when the catalog holds no paid model to try.
+        try:
+            paid = [m for m in (openrouter_state().get("models") or [])
+                    if not str(m.get("id", "")).endswith(":free")]
+        except Exception:
+            paid = []
+        if not paid:
+            _job_step(job, "preflight", "بيتأكد من الكوتة الأول...", "done",
+                      f"المتبقي اليوم: {remaining} طلبًا.")
+            return False, (f"الحصة المجانية شبه منتهية — متبقي {remaining} فقط. "
+                           "استنى تجديدها ٢:٠٠ الفجر أو قلل الطلب.")
+        _job_step(job, "preflight", "بيتأكد من الكوتة الأول...", "done",
+                  f"المتبقي اليوم: {remaining} طلبًا — هجرّب الموديلات المدفوعة كمان (من غير أي دفع).")
+    else:
+        _job_step(job, "preflight", "بيتأكد من الكوتة الأول...", "done",
+                  f"المتبقي اليوم: {remaining if remaining is not None else 'غير معروف'} طلبًا.")
     try:
         s = run_health_check(full=False)
         down = [k for k in ("gateway", "proxy", "bridge", "tunnel") if not s.get(k)]
@@ -2311,8 +2526,12 @@ def _run_agent_job(job):
                         job["status"] = "done"
                         job["reply"] = summary
                     add_message("assistant", "text", text=summary, model=job.get("model"))
+                    _maybe_voice_reply(job, summary)
                     return
-                if "quota" in err:
+                if err == "quota-exhausted-paid-unavailable":
+                    reply = ("الحصة المجانية منتهية، وجرّبت الموديلات المدفوعة كمان — "
+                             "كلهم رفضوا (402: مفيش رصيد مدفوع) — استنى تجديد الحصة ٢:٠٠ الفجر.")
+                elif "quota" in err:
                     reply = "انتهت الحصة المجانية اليوم — ترجع ٢:٠٠ الفجر."
                 elif "budget" in err:
                     reply = ("وصلت لحد الخطوات المسموح في الرد ده. "
@@ -2334,6 +2553,7 @@ def _run_agent_job(job):
                     job["status"] = "done"
                     job["reply"] = reply
                 add_message("assistant", "text", text=reply, model=job.get("model"))
+                _maybe_voice_reply(job, reply)
                 return
             messages.append({"role": "assistant", "content": content or None,
                              "tool_calls": calls})
@@ -2375,6 +2595,7 @@ def _run_agent_job(job):
             job["status"] = "done"
             job["reply"] = reply
         add_message("assistant", "text", text=reply, model=job.get("model"))
+        _maybe_voice_reply(job, reply)
     except Exception as exc:  # noqa: BLE001
         with _AGENT_JOBS_LOCK:
             job["status"] = "error"
@@ -2384,18 +2605,22 @@ def _run_agent_job(job):
             add_message("assistant", "text", text=job["reply"], model=job.get("model"))
         except Exception:
             pass
+    finally:
+        _save_job(job)
 
 
-def start_agent_job(text, file_id=None):
+def start_agent_job(text, file_id=None, voice_reply=False):
     job_id = secrets.token_hex(8)
     job = {"id": job_id, "text": text, "file_id": file_id,
            "status": "running", "phase": "start", "steps": [],
            "reply": "", "model": None, "requests_used": 0,
            "quota_remaining": None, "pending_action": None,
            "warnings": [], "error": "", "messages": None,
+           "voice_reply": bool(voice_reply),
            "created_at": time.time()}
     with _AGENT_JOBS_LOCK:
         _AGENT_JOBS[job_id] = job
+    _save_job(job)
     add_message("user", "text", text=text)
     threading.Thread(target=_run_agent_job, args=(job,), daemon=True).start()
     return job_id
@@ -2414,6 +2639,7 @@ def confirm_agent_job(job_id, action_id, approve):
             job["pending_action"] = None
             job["status"] = "error"
             job["error"] = "انتهت مهلة التأكيد (١٠ دقائق) — أعد الطلب."
+        _save_job(job)
         return {"ok": False, "error": "expired"}
     name = pending.get("tool")
     args = pending.get("args") or {}
@@ -2451,6 +2677,7 @@ def confirm_agent_job(job_id, action_id, approve):
         job["messages"] = messages
         if job.get("status") == "needs_confirmation":
             job["status"] = "running"
+    _save_job(job)
     threading.Thread(target=_run_agent_job, args=(job,), daemon=True).start()
     return {"ok": True, "approved": bool(approve)}
 
@@ -2602,15 +2829,62 @@ def _tool_analyze_video(args):
     return _clip("\n\n".join(parts), 4000)
 
 
-def _tool_generate_audio(args):
-    text = str(args.get("text") or "").strip()
-    voice = str(args.get("voice") or "achird").strip().lower()
+# ---- voice replies (v1.2.0): Instinct-style voice notes ----
+# Voice choice by FEELING of the reply text (standing rule, not rotation):
+# Charon = deep, reflective, religious content; Achird = warm practical
+# everyday advice (the default). A deterministic keyword heuristic — no
+# model call is spent choosing the voice.
+_CHARON_STRONG = ("قرآن", "حديث", "تأمل", "خشوع", "الموت", "الآخرة",
+                  "قال الله", "قال تعالى", "عز وجل", "سبحانه")
+_CHARON_MARKERS = ("دعاء", "استغفار", "توبة", "إيمان", "صلاة", "ذكر", "نبي",
+                   "رسول", "صبر", "قلب", "روح", "جنة", "جنّة", "نار", "حساب",
+                   "قبر", "رزق", "توكل", "يقين", "خشية", "رحمة", "غفران", "هداية",
+                   "تعالى")
+
+VOICE_REPLY_MAX_CHARS = 600  # voice replies are 1–3 sentences, never long narration
+TTSMP3_USAGE_FILE = DATA / "ttsmp3_usage.json"
+
+
+def _voice_for_reply(text):
+    """Achird or Charon, by the feeling of the reply text."""
+    t = str(text or "")
+    if any(w in t for w in _CHARON_STRONG):
+        return "charon"
+    hits = {w for w in _CHARON_MARKERS if w in t}
+    return "charon" if len(hits) >= 2 else "achird"
+
+
+def _ttsmp3_usage_today():
+    """Today's recorded ttsMP3 usage (used, limit). A lower bound from the
+    last synthesis response — there is no separate balance endpoint."""
+    try:
+        rec = json.loads(TTSMP3_USAGE_FILE.read_text(encoding="utf-8"))
+        if rec.get("date") == time.strftime("%Y-%m-%d"):
+            return int(rec.get("used") or 0), int(rec.get("limit") or 1000)
+    except Exception:
+        pass
+    return 0, 1000
+
+
+def _ttsmp3_record_usage(used, limit):
+    try:
+        TTSMP3_USAGE_FILE.write_text(json.dumps(
+            {"date": time.strftime("%Y-%m-%d"), "used": int(used), "limit": int(limit)}),
+            encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _synthesize_speech(text, voice):
+    """ttsMP3 -> local mp3. Returns {ok, file_id, name, size, url, used,
+    limit, error}. Adds NO chat message — callers decide how to present
+    the audio. Never raises."""
+    voice = str(voice or "achird").strip().lower()
     if voice not in ("achird", "charon"):
         voice = "achird"
+    text = str(text or "").strip()
     if not text:
-        return "النص فارغ."
-    if len(text) > 900:
-        return "النص طويل جدًا لتوليد مرة واحدة — قسمه لأجزاء أقل من 900 حرف."
+        return {"ok": False, "error": "النص فارغ."}
     instruction = ""
     if VOICE_STYLE_DIR is not None:
         style_file = VOICE_STYLE_DIR / f"{voice}_style.txt"
@@ -2632,22 +2906,24 @@ def _tool_generate_audio(args):
             data = json.loads(raw)
             break
         except urllib.error.HTTPError as exc:
-            return f"تعذرت خدمة الصوت (HTTP {exc.code}) — جرّب لاحقًا."
+            return {"ok": False, "error": f"تعذرت خدمة الصوت (HTTP {exc.code}) — جرّب لاحقًا."}
         except Exception as exc:  # noqa: BLE001
             last_err = f"{type(exc).__name__}: {exc}"
             time.sleep(2)
     if data is None:
-        return (f"تعذرت خدمة الصوت: انقطع الاتصال أثناء رد الخدمة ({last_err}) "
-                "بعد 3 محاولات — جرّب لاحقًا.")
+        return {"ok": False, "error": f"تعذرت خدمة الصوت: انقطع الاتصال أثناء رد الخدمة ({last_err}) بعد 3 محاولات — جرّب لاحقًا."}
+    used = data.get("FreeUsed")
+    limit = data.get("FreeLimit")
+    if used is not None and limit is not None:
+        _ttsmp3_record_usage(used, limit)
     if data.get("Error") != 0:
-        used = data.get("FreeUsed")
-        limit = data.get("FreeLimit")
         quota_note = (f" (المستخدم اليوم: {used}/{limit} حرف — الحصة المجانية خلصت وترجع بكرة)"
                       if used is not None and limit is not None else "")
-        return f"رفضت خدمة الصوت: {data.get('Error')}{quota_note}"
+        return {"ok": False, "error": f"رفضت خدمة الصوت: {data.get('Error')}{quota_note}",
+                "used": used, "limit": limit}
     url = data.get("URL") or ""
     if not url:
-        return "خدمة الصوت لم ترجع ملفًا."
+        return {"ok": False, "error": "خدمة الصوت لم ترجع ملفًا."}
     file_id = secrets.token_hex(8)
     name = safe_name(f"narration_{voice}") + ".mp3"
     dest = UPLOADS / f"{file_id}_{name}"
@@ -2680,18 +2956,85 @@ def _tool_generate_audio(args):
                 complete = False
                 last_err = f"ناقص ({total} من {want} بايت)"
         if not complete:
-            return (f"تعذر تنزيل ملف الصوت كاملًا: {last_err} — "
-                    "الصوت نفسه اتولد على الخدمة لكن التنزيل بيتقطع؛ لا تعيد التوليد، "
-                    "أخبر المستخدم وحاول لاحقًا.")
+            return {"ok": False, "error": f"تعذر تنزيل ملف الصوت كاملًا: {last_err} — الصوت نفسه اتولد على الخدمة لكن التنزيل بيتقطع؛ لا تعيد التوليد، أخبر المستخدم وحاول لاحقًا.",
+                    "used": used, "limit": limit}
     except Exception as exc:  # noqa: BLE001
-        return f"تعذر تنزيل ملف الصوت: {exc}"
-    meta = {"id": file_id, "name": name, "mime": "audio/mpeg", "size": total}
+        return {"ok": False, "error": f"تعذر تنزيل ملف الصوت: {exc}"}
+    return {"ok": True, "file_id": file_id, "name": name, "size": total,
+            "url": f"/api/file/{file_id}", "used": used, "limit": limit}
+
+
+def _update_message(msg_id, **fields):
+    """Rewrite one stored chat message in place (used to swap the
+    'recording…' placeholder for the finished voice-note bubble)."""
+    messages = load_messages()
+    for m in messages:
+        if m.get("id") == msg_id:
+            m.update(fields)
+            save_messages(messages)
+            return True
+    return False
+
+
+def _voice_reply_worker(job_id, text, voice):
+    """Background: synthesise the agent's reply as a voice note, then swap
+    the placeholder for the audio bubble. Never raises, never re-generates
+    on failure (the synthesis itself already spent quota when it ran)."""
+    ph = add_message("assistant", "text", text="🎙️ جارٍ تسجيل الرد الصوتي…")
+    used, limit = _ttsmp3_usage_today()
+    if used + len(text) > limit:
+        _update_message(ph["id"], text="تعذّر تسجيل الرد الصوتي — حصة الصوت المجانية لليوم خلصت، وترجع بكرة. (الرد النصي فوق موجود.)")
+        return
+    res = _synthesize_speech(text, voice)
+    if not res.get("ok"):
+        _update_message(ph["id"], text="تعذّر تسجيل الرد الصوتي — " + str(res.get("error") or "حاول لاحقًا") + " (الرد النصي فوق موجود.)")
+        return
+    meta = {"id": res["file_id"], "name": res["name"], "mime": "audio/mpeg",
+            "size": res["size"], "url": res["url"], "voice_note": True}
+    _update_message(ph["id"], kind="file", text=f"رد صوتي ({voice})", file=meta)
+
+
+def _maybe_voice_reply(job, reply):
+    """After an agent job delivers its text reply, voice it when the job
+    came from a voice note. The text reply is never blocked on the audio:
+    synthesis runs in a background thread and the bubble lands when ready.
+    Error/quota replies are text-only (nothing to voice)."""
+    if not job.get("voice_reply"):
+        return
+    text = (reply or "").strip()
+    if not text or "انتهت الحصة" in text or "تعذّر" in text:
+        return
+    if len(text) > VOICE_REPLY_MAX_CHARS:
+        cut = text[:VOICE_REPLY_MAX_CHARS]
+        ends = [cut.rfind(s) for s in ("؟", ".", "!", "…", "\n")]
+        last = max(ends)
+        text = cut[: last + 1] if last > 100 else cut
+    voice = _voice_for_reply(text)
+    threading.Thread(target=_voice_reply_worker,
+                     args=(job.get("id"), text, voice), daemon=True).start()
+
+
+def _tool_generate_audio(args):
+    """Agent tool: generate narration audio. Thin wrapper around
+    _synthesize_speech — the same synthesis the voice replies use."""
+    text = str(args.get("text") or "").strip()
+    voice = str(args.get("voice") or "achird").strip().lower()
+    if voice not in ("achird", "charon"):
+        voice = "achird"
+    if not text:
+        return "النص فارغ."
+    if len(text) > 900:
+        return "النص طويل جدًا لتوليد مرة واحدة — قسمه لأجزاء أقل من 900 حرف."
+    res = _synthesize_speech(text, voice)
+    if not res.get("ok"):
+        return res.get("error") or "تعذرت خدمة الصوت."
+    meta = {"id": res["file_id"], "name": res["name"], "mime": "audio/mpeg", "size": res["size"]}
     add_message("assistant", "file", text=f"سرد {voice}: {text[:80]}",
-                file_meta={**meta, "url": f"/api/file/{file_id}"})
-    used = data.get("FreeUsed")
-    limit = data.get("FreeLimit")
+                file_meta={**meta, "url": res["url"]})
+    used = res.get("used")
+    limit = res.get("limit")
     left = f" — المتبقي اليوم في ttsMP3: {int(limit) - int(used)} حرف." if used is not None and limit is not None else ""
-    return f"تم توليد السرد ({voice}) ✅ — {total} بايت، ظهر في الشات كملف صوت.{left}"
+    return f"تم توليد السرد ({voice}) ✅ — {res['size']} بايت، ظهر في الشات كملف صوت.{left}"
 
 
 def _video_status(number):
@@ -3103,6 +3446,48 @@ def find_file(file_id: str):
                 "path": str(path),
             }
     return None
+
+
+def _apply_chain_plan(primary: str, fallbacks: list) -> dict:
+    """Write the full auto-switch chain plan into the gateway config
+    (primary + fallbacks, paid allowed) — the same nodes do_apply() writes,
+    same atomic replace. Used ONLY by the auto-switch button (chain=true);
+    manual selection goes through do_apply and stays free-only. Validates
+    every id against the live catalog first; the primary must be free."""
+    try:
+        catalog = get_models_catalog()
+        ids = {str(m.get("id")) for m in catalog.get("models", [])
+               if isinstance(m.get("id"), str)}
+        free_ids = {i for i in ids if i.endswith(":free")}
+    except Exception:
+        return {"ok": False, "error": "catalog-unavailable"}
+    if primary not in free_ids:
+        return {"ok": False, "error": "primary-not-free"}
+    clean = []
+    for fb in fallbacks:
+        fb = str(fb)
+        if fb != primary and fb in ids and fb not in clean:
+            clean.append(fb)
+        if len(clean) >= 512:  # full catalog (~472) — never truncate a restore
+            break
+    cfg_path = HOME / ".openclaw" / "openclaw.json"
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {"ok": False, "error": "config-unreadable"}
+    model_obj = {"primary": "openrouter/" + primary,
+                 "fallbacks": ["openrouter/" + f for f in clean]}
+    try:
+        agents = cfg.setdefault("agents", {})
+        agents.setdefault("defaults", {})["model"] = model_obj
+        agents.setdefault("entries", {}).setdefault("main", {})["model"] = model_obj
+        tmp_path = cfg_path.with_suffix(".json.page-tmp")
+        tmp_path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False),
+                            encoding="utf-8")
+        os.replace(tmp_path, cfg_path)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"config-write-failed: {exc}"}
+    return {"ok": True, "primary": primary, "fallbacks": clean}
 
 
 # ------------------------------------------------------------- qr/server ---
@@ -3705,6 +4090,13 @@ class Handler(BaseHTTPRequestHandler):
             with _AGENT_JOBS_LOCK:
                 job = _AGENT_JOBS.get(job_id)
             if not job:
+                # Restart-proof: a job created before a bridge restart
+                # lives on disk; restore it so the poll sees its state.
+                job = _load_job_file(job_id)
+                if job:
+                    with _AGENT_JOBS_LOCK:
+                        _AGENT_JOBS[job_id] = job
+            if not job:
                 self._send_json({"ok": False, "error": "job-not-found"}, status=404)
             else:
                 self._send_json({"ok": True, "job": _job_view(job)})
@@ -3795,6 +4187,33 @@ class Handler(BaseHTTPRequestHandler):
             file_id = str(payload.get("file_id") or "") or None
             job_id = start_agent_job(text, file_id)
             self._send_json({"ok": True, "job_id": job_id})
+        elif path == "/api/agent/voice":
+            # Voice note in -> agent job out, with a voice-note reply.
+            # Transcription is local whisper (free, no model calls); the
+            # agent then answers the transcribed text, and the reply is
+            # synthesised as a voice note after the text lands (async).
+            payload = self._read_json()
+            file_id = str((payload or {}).get("file_id", "")).strip()
+            if not file_id:
+                self._send_json({"ok": False, "error": "missing-file_id"}, status=400)
+                return
+            upath, meta = _upload_path(file_id)
+            if not upath:
+                self._send_json({"ok": False, "error": "file-not-found"}, status=404)
+                return
+            mime = str((meta or {}).get("mime", ""))
+            if not mime.startswith("audio/"):
+                self._send_json({"ok": False, "error": "not-audio"}, status=400)
+                return
+            text = _tool_transcribe_media({"file_id": file_id})
+            if (not text or text.startswith("تعذر") or
+                    text.startswith("الملف غير موجود") or
+                    text.startswith("(لا يوجد كلام واضح")):
+                self._send_json({"ok": False, "error": "transcribe-failed",
+                                 "detail": text}, status=502)
+                return
+            job_id = start_agent_job(text, file_id, voice_reply=True)
+            self._send_json({"ok": True, "job_id": job_id, "transcript": text})
         elif path == "/api/agent/confirm":
             payload = self._read_json()
             job_id = str((payload or {}).get("job_id", ""))
@@ -3807,6 +4226,17 @@ class Handler(BaseHTTPRequestHandler):
             payload = self._read_json()
             if not payload or not str(payload.get("primary", "")).strip():
                 self._send_json({"ok": False, "error": "bad-request"}, status=400)
+                return
+            if payload.get("chain") is True:
+                # Auto-switch button: write the FULL chain plan (free first,
+                # then paid) into the gateway config. Manual "use now" never
+                # sets chain and stays free-only via do_apply below.
+                result = _apply_chain_plan(
+                    str(payload["primary"]),
+                    [str(f) for f in (payload.get("fallbacks") or [])],
+                )
+                openrouter_state(force=True)
+                self._send_json(result, status=200 if result.get("ok") else 400)
                 return
             rc, out, err = run(
                 [sys.executable, str(BIN / "page_openrouter.py"), "apply"],
@@ -4197,6 +4627,10 @@ class Handler(BaseHTTPRequestHandler):
             "size": meta["size"],
             "url": f"/api/file/{meta['id']}",
         }
+        if fields.get("voice_note") == "1":
+            # A recorded voice note (mic button) renders as a WhatsApp-style
+            # voice bubble (audio only), not a generic file chip.
+            public_meta["voice_note"] = True
         msg = add_message("user", "file", text=caption, file_meta=public_meta)
         self._send_json({"ok": True, "message": msg, "file": public_meta})
 
@@ -4204,6 +4638,9 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     UPLOADS.mkdir(parents=True, exist_ok=True)
     DATA.mkdir(parents=True, exist_ok=True)
+    # Agent jobs: restore persisted jobs so a restart never loses a job
+    # the app is polling; interrupted ones come back as a clear error.
+    _load_jobs()
     # Models catalog: populate the disk cache at startup, then re-fetch
     # every 6 h in the background so new models appear on their own.
     refresh_models_background()

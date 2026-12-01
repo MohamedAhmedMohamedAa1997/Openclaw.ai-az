@@ -138,6 +138,12 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
 .composer .box{flex:1;background:var(--panel);border-radius:24px;box-shadow:var(--shadow);display:flex;align-items:center;padding:4px 6px 4px 12px;gap:4px}
 .composer textarea{flex:1;border:0;outline:0;background:none;resize:none;max-height:120px;padding:8px 2px;line-height:1.45}
 .composer textarea::placeholder{color:var(--muted)}
+/* mic: hold-to-record voice notes, WhatsApp-style */
+.mic-btn{flex:none;width:44px;height:44px;border-radius:50%;border:0;background:var(--accent);color:#fff;display:flex;align-items:center;justify-content:center;cursor:pointer;box-shadow:var(--shadow);touch-action:none;position:relative}
+.mic-btn svg{width:22px;height:22px}
+.mic-btn.recording{background:#d32f2f;animation:micpulse 1.1s ease-in-out infinite}
+@keyframes micpulse{0%,100%{transform:scale(1)}50%{transform:scale(1.12)}}
+.rec-timer{position:absolute;top:-22px;left:50%;transform:translateX(-50%);background:#d32f2f;color:#fff;font-size:12px;font-weight:700;padding:2px 8px;border-radius:10px;white-space:nowrap}
 .attach-btn{width:36px;height:36px;border-radius:50%;color:var(--muted);display:flex;align-items:center;justify-content:center;flex:none}
 .attach-btn:active{background:var(--panel2)}
 .attach-btn svg{width:22px;height:22px}
@@ -192,6 +198,10 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
 .link-btn.danger{color:var(--red)}
 .model-row{display:flex;align-items:center;gap:10px;padding:10px 2px;border-bottom:1px solid var(--border)}
 .model-row:last-child{border-bottom:0}
+/* model search: client-side filter over the already-fetched catalog */
+#model-search{width:100%;box-sizing:border-box;border:1px solid var(--border);border-radius:12px;background:var(--panel);color:var(--text);font-size:14px;padding:10px 12px;margin:8px 0 2px;outline:0}
+#model-search:focus{border-color:var(--accent)}
+#model-count{font-size:12.5px;color:var(--muted);margin:2px 0 4px;min-height:15px}
 .model-row .mi{flex:1;min-width:0}
 .model-row .mn{font-weight:600;font-size:14.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .model-row .ms{font-size:12.5px;color:var(--muted)}
@@ -310,6 +320,10 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
           </button>
         </div>
+        <button class="mic-btn" id="btn-mic" title="اضغط مطوّل وسجّل رسالة صوتية" aria-label="تسجيل رسالة صوتية">
+          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2z"/></svg>
+          <span class="rec-timer" id="rec-timer" style="display:none">0:00</span>
+        </button>
         <button class="send-btn" id="btn-send" title="إرسال" aria-label="إرسال">
           <svg viewBox="0 0 24 24" fill="currentColor"><path d="M3.4 20.4 21.5 12 3.4 3.6l-.01 6.53L14 12 3.39 13.87l.01 6.53z"/></svg>
         </button>
@@ -333,7 +347,7 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
 
       <div class="card">
         <h2>التوكن والموديلات</h2>
-        <div class="sub">كل موديلات OpenRouter — المجانية شغالة، والمدفوعة مقفولة تماماً</div>
+        <div class="sub">كل موديلات OpenRouter — المجانية أولاً (الأقل استخداماً أولاً)، والتبديل التلقائي بيجرّب المدفوعة بس لو المجانية خلصت — ومن غير أي دفع</div>
         <div id="account-box" class="mt12"></div>
         <div id="model-summary" class="muted"></div>
         <div class="btn-row mt12">
@@ -457,10 +471,12 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
         <div class="sub mt12">الطرفية (Terminal) — أوامر مباشرة على السيرفر من كيبورد الموبايل:</div>
         <div class="logbox mt12" id="term-out">…</div>
         <div class="or-row mt12">
+          <span class="muted" id="term-cwd" dir="ltr" style="font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:45%">~/workspace</span>
           <input id="term-input" type="text" dir="ltr" placeholder="ls" autocomplete="off" autocapitalize="off" spellcheck="false">
           <button class="btn" id="btn-term-run">▶ تشغيل</button>
         </div>
-        <div class="sub mt12">مثال: <code>ls</code> ، <code>ps aux | head</code> ، <code>df -h</code> — قيم المفاتيح والرموز بتتغطى تلقائيًا في الناتج.</div>
+        <div class="sub mt12">مثال: <code>ls</code> ، <code>ps aux | head</code> ، <code>df -h</code> — قيم المفاتيح والرموز بتتغطى تلقائيًا في الناتج. المجلد الحالي بيتحفظ بين الأوامر (<code>cd</code> بيغيّره)، وأسهم ↑ ↓ بتجيب الأوامر اللي فاتت.</div>
+        <div class="sub mt12">أوامر السيرفر من التيرمينال: <code>claw status</code> للحالة، <code>claw restart-gateway</code> / <code>claw restart-proxy</code> / <code>claw restart-bridge</code> / <code>claw restart-tunnel</code> / <code>claw restart-desktop</code> لإعادة التشغيل، <code>claw stop</code> / <code>claw start</code> للإيقاف والتشغيل، <code>claw logs gateway</code> للسجلات، <code>claw help</code> لكل الأوامر.</div>
         <div class="sub mt12">سطح المكتب (Desktop) — تحكم كامل بالماوس والكيبورد من موبايلك، جنب التيرمينال:</div>
         <div class="mt12" id="desktop-status"><span class="pill grey">…</span></div>
         <div class="mt12" id="desktop-wrap" style="display:none">
@@ -487,7 +503,32 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
         <div class="mt12" id="oc-channels"></div>
         <div class="sub mt12">حالة الإعدادات (قراءة بس — من غير أي مفاتيح أو أسرار):</div>
         <div class="mt12" id="oc-config"></div>
-        <div class="muted mt8">أي حاجة تانية (تعديل الإعدادات، الربط، الموافقات، السجلات) تتعمل من التيرمينال اللي فوق في شاشة الـ VM.</div>
+        <div class="sub mt12">التحكم — من هنا مباشرة، من غير ما تطلع من التطبيق:</div>
+        <div class="mt12" id="oc-controls">
+          <div class="kv"><span class="k">البوابة (Gateway)</span><span class="v">
+            <button class="btn ghost" id="btn-oc-restart-gw">↻ إعادة تشغيل</button>
+            <button class="btn danger" id="btn-oc-stop-gw">⏻ إيقاف</button>
+            <button class="btn" id="btn-oc-start-gw">▶ تشغيل</button>
+          </span></div>
+          <div class="kv"><span class="k">الوسيط (Proxy)</span><span class="v">
+            <button class="btn ghost" id="btn-oc-restart-px">↻ إعادة تشغيل</button>
+            <button class="btn danger" id="btn-oc-stop-px">⏻ إيقاف</button>
+            <button class="btn" id="btn-oc-start-px">▶ تشغيل</button>
+          </span></div>
+          <div class="kv"><span class="k">الجسر والنفق</span><span class="v">
+            <button class="btn ghost" id="btn-oc-restart-br">↻ الجسر</button>
+            <button class="btn ghost" id="btn-oc-restart-tn">↻ النفق</button>
+          </span></div>
+          <div class="kv"><span class="k">الموديل</span><span class="v">
+            <button class="btn ghost" id="btn-oc-models">🔍 كل الموديلات</button>
+            <button class="btn ghost" id="btn-oc-autoswitch">⚡ تفعيل التبديل التلقائي</button>
+          </span></div>
+          <div class="kv"><span class="k">الصحة والسجلات</span><span class="v">
+            <button class="btn ghost" id="btn-oc-health">🔍 فحص دلوقتي</button>
+            <button class="btn ghost" id="btn-oc-logs">📋 سجلات السيرفر</button>
+          </span></div>
+        </div>
+        <div class="muted mt8">السجلات الكاملة والربط والقنوات موجودة في شاشة الـ VM فوق (التيرمينال فيه أوامر <code>claw</code> للتحكم الكامل). الجسر والنفق ليهم إعادة تشغيل بس — إيقافهم بيقطع اتصال التطبيق نفسه.</div>
       </div>
 
       <div class="card qr-box">
@@ -678,6 +719,9 @@ function linkify(text) {
 }
 function fileHtml(f) {
   const url = f.url;
+  // A voice note (recorded mic message or the agent's voice reply) renders
+  // as a WhatsApp-style audio bubble — no file chip, no download link.
+  if (f.voice_note) return `<audio class="att voice-note" src="${esc(url)}" controls preload="metadata"></audio>`;
   const name = esc(f.name || "ملف");
   const size = fmtBytes(f.size);
   const mime = (f.mime || "").toLowerCase();
@@ -804,7 +848,7 @@ function renderMessages(list) {
   box.innerHTML = "";
   renderedIds = []; renderedLastDay = "";
   if (!list.length) {
-    box.innerHTML = `<div class="empty">أهلاً بيك 👋<br>اكتب رسالة لـ Muse-Claw، أو ابعت صورة / فيديو / ملف صوت من زرار المشبك.</div>`;
+    box.innerHTML = `<div class="empty">أهلاً بيك 👋<br>اكتب رسالة لـ Muse-Claw، أو ابعت صورة / فيديو / ملف صوت من زرار المشبك — أو اضغط مطوّل على زرار الميك وسجّل رسالة صوتية، وهيرد عليك بفويس زي إنستنكت.</div>`;
     return;
   }
   const shown = list.slice(-MAX_MSGS);
@@ -858,11 +902,12 @@ function autoGrow() {
 }
 
 /* ---------- upload ---------- */
-function uploadFile(file, caption) {
+function uploadFile(file, caption, opts) {
   return new Promise((resolve, reject) => {
     const fd = new FormData();
     fd.append("file", file);
     if (caption) fd.append("caption", caption);
+    if (opts && opts.voiceNote) fd.append("voice_note", "1");
     const xhr = new XMLHttpRequest();
     xhr.open("POST", "/api/upload");
     xhr.setRequestHeader("Authorization", "Bearer " + token);
@@ -881,6 +926,80 @@ function uploadFile(file, caption) {
     xhr.onerror = () => { prog.style.display = "none"; reject(new Error("network error")); };
     xhr.send(fd);
   });
+}
+
+/* ---------- voice notes: hold-to-record, WhatsApp-style ---------- */
+/* Press-and-hold the mic button: records in-page (MediaRecorder), up to
+   120 s; release to send. Under 1 s cancels. The clip uploads as a voice
+   note, then starts an agent job via /api/agent/voice — the bridge
+   transcribes it locally, the agent answers, and the reply comes back as
+   a voice-note bubble (Achird/Charon by the feeling of the reply).
+   In the app the WebView needs the native audio-capture permission grant
+   (MainActivity onPermissionRequest); in a desktop browser getUserMedia
+   asks directly. */
+const MIC_MAX_SEC = 120;
+let recState = null;
+function recTimerText(sec) { return Math.floor(sec / 60) + ":" + String(Math.floor(sec % 60)).padStart(2, "0"); }
+async function micStart(e) {
+  if (e) e.preventDefault();
+  if (recState) return;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { toast("التسجيل الصوتي مش متاح في المتصفح ده"); return; }
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+  catch (err) { toast("تعذّر الوصول للميكروفون — فعّل إذن الميكروفون من إعدادات التطبيق"); return; }
+  const mime = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus"].find(t => { try { return MediaRecorder.isTypeSupported(t); } catch (_) { return false; } }) || "";
+  let recorder;
+  try { recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined); }
+  catch (err) { stream.getTracks().forEach(t => t.stop()); toast("تعذّر بدء التسجيل"); return; }
+  const chunks = [];
+  recorder.ondataavailable = (ev) => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+  const btn = $("#btn-mic"), timer = $("#rec-timer");
+  btn.classList.add("recording");
+  timer.style.display = "";
+  const startedAt = Date.now();
+  const tick = setInterval(() => {
+    const sec = (Date.now() - startedAt) / 1000;
+    timer.textContent = recTimerText(sec);
+    if (sec >= MIC_MAX_SEC) micStop(true);
+  }, 250);
+  recState = { recorder, chunks, stream, tick, startedAt };
+  recorder.start(250);
+}
+function micStop(send) {
+  if (!recState) return;
+  const st = recState; recState = null;
+  clearInterval(st.tick);
+  $("#btn-mic").classList.remove("recording");
+  $("#rec-timer").style.display = "none";
+  const durSec = (Date.now() - st.startedAt) / 1000;
+  st.recorder.onstop = async () => {
+    st.stream.getTracks().forEach(t => t.stop());
+    if (!send || durSec < 1) { if (send) toast("التسجيل قصير جداً — اضغط مطوّل أكتر من ثانية"); return; }
+    const blob = new Blob(st.chunks, { type: st.recorder.mimeType || "audio/webm" });
+    const file = new File([blob], "voice-note-" + Date.now() + ".webm", { type: blob.type });
+    try {
+      const d = await uploadFile(file, "", { voiceNote: true });
+      startVoiceJob(d.file.id);
+      loadMessages();
+    } catch (err) { toast("تعذّر رفع الرسالة الصوتية"); }
+  };
+  try { st.recorder.stop(); } catch (_) { st.stream.getTracks().forEach(t => t.stop()); }
+}
+async function startVoiceJob(fileId) {
+  try {
+    const d = await api("/api/agent/voice", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ file_id: fileId }) });
+    agentJobId = d.job_id;
+    pollAgentJob(agentJobId);
+  } catch (e) { toast("تعذّر بدء الرد الصوتي"); }
+}
+function bindMicButton() {
+  const btn = $("#btn-mic");
+  if (!btn) return;
+  btn.addEventListener("pointerdown", (e) => { try { btn.setPointerCapture(e.pointerId); } catch (_) {} micStart(e); });
+  btn.addEventListener("pointerup", () => micStop(true));
+  btn.addEventListener("pointercancel", () => micStop(false));
+  btn.addEventListener("pointerleave", () => { if (recState) micStop(true); });
+  btn.addEventListener("contextmenu", (e) => e.preventDefault());
 }
 
 /* ---------- agent mode ---------- */
@@ -1055,6 +1174,55 @@ function modelDetails(m) {
   return lines.join("");
 }
 function freeList() { return (fullModels || models).filter((m) => String(m.id).endsWith(":free")); }
+function paidList() { return (fullModels || models).filter((m) => !String(m.id).endsWith(":free")); }
+/* ---------- model search (v1.2.0): client-side filter over the list
+   already fetched from OpenRouter — no extra API calls. Matches name or
+   id (provider is the part before "/" in the id, so "qwen", "google",
+   "meta" all work). Ordering is untouched: free first, least-used first,
+   then paid. Clearing the box restores the full list. */
+let sheetFree = [], sheetPaid = [];
+function modelMatches(m, q) {
+  if (!q) return true;
+  const hay = ((m.name || "") + " " + (m.id || "")).toLowerCase();
+  return hay.includes(q);
+}
+function modelRowHtml(m, isFree) {
+  const used = counts[m.id]?.attempts || 0;
+  const cur = m.id === currentPrimary ? ` <span class="pill">الحالي</span>` : "";
+  if (isFree) return `<div class="model-row"><div class="mi"><div class="mn">${esc(m.name || m.id)}${cur}</div><div class="ms">${esc(m.id)}</div>${modelDetails(m)}</div><span class="use">${used} طلب</span><button class="btn ghost" data-use="${esc(m.id)}">استخدمه دلوقتي</button></div>`;
+  return `<div class="model-row"><div class="mi"><div class="mn">${esc(m.name || m.id)}</div><div class="ms">${esc(m.id)}</div>${modelDetails(m)}</div><span class="lock">🔒 مدفوع</span></div>`;
+}
+function bindModelUseButtons() {
+  document.querySelectorAll("#model-rows [data-use]").forEach((b) => b.addEventListener("click", async () => {
+    const id = b.getAttribute("data-use");
+    b.disabled = true;
+    try {
+      const d = await api("/api/models/apply", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ primary: id, fallbacks: currentFallbacks }) });
+      if (d.ok) { toast("تم — النموذج الحالي: " + id.split("/").pop()); closeSheet(); loadUsage(); }
+      else toast("تعذّر التبديل");
+    } catch (e) { toast("تعذّر التبديل"); }
+    b.disabled = false;
+  }));
+}
+function renderModelRows() {
+  const input = $("#model-search");
+  const q = (input ? input.value : "").trim().toLowerCase();
+  const free = sheetFree.filter((m) => modelMatches(m, q));
+  const paid = sheetPaid.filter((m) => modelMatches(m, q));
+  const el = $("#model-rows");
+  if (!el) return;
+  let html = "";
+  for (const m of free) html += modelRowHtml(m, true);
+  if (paid.length) {
+    html += `<div class="muted mt12">موديلات مدفوعة (${paid.length}) — مقفولة للاختيار اليدوي؛ التبديل التلقائي بيجرّبها بس لو المجانية خلصت، ومن غير أي دفع:</div>`;
+    for (const m of paid) html += modelRowHtml(m, false);
+  }
+  if (!free.length && !paid.length) html = `<div class="empty">مفيش موديلات مطابقة لـ «${esc(q)}» — امسح البحث عشان ترجع القايمة كاملة.</div>`;
+  el.innerHTML = html;
+  bindModelUseButtons();
+  const cnt = $("#model-count");
+  if (cnt) cnt.textContent = q ? `${free.length + paid.length} من ${sheetFree.length + sheetPaid.length} موديل` : "";
+}
 function renderModelSummary() {
   const list = (fullModels && fullModels.length) ? fullModels : models;
   const free = list.filter((m) => String(m.id).endsWith(":free"));
@@ -1074,42 +1242,32 @@ async function openModels() {
   try { meta = await loadFullModels(); }
   catch (e) { /* fall back to whatever list we already have */ }
   const list = (fullModels && fullModels.length) ? fullModels : models;
-  const free = [...list.filter((m) => String(m.id).endsWith(":free"))].sort((a, b) => (counts[a.id]?.attempts || 0) - (counts[b.id]?.attempts || 0));
-  const paid = list.filter((m) => !String(m.id).endsWith(":free"));
+  sheetFree = [...list.filter((m) => String(m.id).endsWith(":free"))].sort((a, b) => (counts[a.id]?.attempts || 0) - (counts[b.id]?.attempts || 0));
+  sheetPaid = list.filter((m) => !String(m.id).endsWith(":free"));
   const upd = meta && meta.updatedUtc ? new Date(meta.updatedUtc) : null;
   const srcTxt = meta ? (meta.source === "live" ? "مباشر من OpenRouter" : "نسخة محفوظة — تعذّر الوصول لـ OpenRouter") : "";
   const updTxt = upd ? `آخر تحديث: ${upd.toLocaleString("ar-EG", {hour:"2-digit", minute:"2-digit", day:"numeric", month:"numeric"})}` : "";
-  let html = `<div class="muted" style="margin-bottom:6px">مرتبة بالأقل استخداماً — دوس «استخدمه دلوقتي» لتبديل النموذج الحالي. ${updTxt}${srcTxt ? " • " + srcTxt : ""}</div>`;
-  for (const m of free) {
-    const used = counts[m.id]?.attempts || 0;
-    const cur = m.id === currentPrimary ? ` <span class="pill">الحالي</span>` : "";
-    html += `<div class="model-row"><div class="mi"><div class="mn">${esc(m.name || m.id)}${cur}</div><div class="ms">${esc(m.id)}</div>${modelDetails(m)}</div><span class="use">${used} طلب</span><button class="btn ghost" data-use="${esc(m.id)}">استخدمه دلوقتي</button></div>`;
-  }
-  if (paid.length) {
-    html += `<div class="muted mt12">موديلات مدفوعة (${paid.length}) — مقفولة، مش هتتستخدم أبداً:</div>`;
-    for (const m of paid) {
-      html += `<div class="model-row"><div class="mi"><div class="mn">${esc(m.name || m.id)}</div><div class="ms">${esc(m.id)}</div>${modelDetails(m)}</div><span class="lock">🔒 مدفوع</span></div>`;
-    }
-  }
+  const html = `<div class="muted" style="margin-bottom:6px">مرتبة بالأقل استخداماً — دوس «استخدمه دلوقتي» لتبديل النموذج الحالي. ${updTxt}${srcTxt ? " • " + srcTxt : ""}</div>` +
+    `<input id="model-search" type="search" placeholder="ابحث بالاسم أو الشركة… (مثال: qwen، google، meta)" autocomplete="off" aria-label="ابحث بين الموديلات">` +
+    `<div class="muted" id="model-count"></div><div id="model-rows"></div>`;
   openSheet("كل الموديلات", html);
-  document.querySelectorAll("[data-use]").forEach((b) => b.addEventListener("click", async () => {
-    const id = b.getAttribute("data-use");
-    b.disabled = true;
-    try {
-      const d = await api("/api/models/apply", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ primary: id, fallbacks: currentFallbacks }) });
-      if (d.ok) { toast("تم — النموذج الحالي: " + id.split("/").pop()); closeSheet(); loadUsage(); }
-      else toast("تعذّر التبديل");
-    } catch (e) { toast("تعذّر التبديل"); }
-    b.disabled = false;
-  }));
+  const input = $("#model-search");
+  if (input) input.addEventListener("input", renderModelRows);
+  renderModelRows();
 }
 async function activateAutoSwitch() {
   const free = [...freeList()].sort((a, b) => (counts[a.id]?.attempts || 0) - (counts[b.id]?.attempts || 0));
   if (!free.length) { toast("لا يوجد نماذج مجانية"); return; }
   const primary = free[0].id;
-  const fallbacks = free.slice(1, 10).map((m) => m.id);
+  // Full chain plan: remaining free (least-used-first), then ALL paid in
+  // catalog order. Paid models only answer if the account already has
+  // paid balance — nothing is ever bought or topped up.
+  const fallbacks = [
+    ...free.slice(1).map((m) => m.id),
+    ...paidList().map((m) => m.id),
+  ];
   try {
-    const d = await api("/api/models/apply", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ primary, fallbacks }) });
+    const d = await api("/api/models/apply", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ primary, fallbacks, chain: true }) });
     if (d.ok) { toast("التبديل التلقائي شغال — يبدأ بالأقل استخداماً ويبدّل لوحده"); loadUsage(); }
     else toast("تعذّر التفعيل");
   } catch (e) { toast("تعذّر التفعيل"); }
@@ -1335,11 +1493,19 @@ function toggleDesktopFull() {
   if (!big) f.scrollIntoView();
 }
 /* ---------- terminal: direct bash on the server ---------- */
+let termHistory = [], termHistIdx = -1;
+function termSetCwd(cwd) {
+  const el = $("#term-cwd");
+  if (el && cwd) el.textContent = cwd.replace(/^\/home\/hatch/, "~");
+}
 async function runTerminal() {
   const input = $("#term-input"), out = $("#term-out");
   if (!input || !out) return;
   const cmd = input.value.trim();
   if (!cmd) return;
+  termHistory.push(cmd);
+  if (termHistory.length > 50) termHistory.shift();
+  termHistIdx = termHistory.length;
   out.textContent += (out.textContent.trim() === "…" ? "" : "\n") + "$ " + cmd + "\n";
   out.scrollTop = out.scrollHeight;
   input.value = "";
@@ -1347,9 +1513,16 @@ async function runTerminal() {
     const d = await api("/api/terminal", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ command: cmd }) });
     if (d.ok) out.textContent += (d.output || "") + `\n[exit ${d.exit_code}]`;
     else out.textContent += "خطأ: " + (d.error || "تعذّر تنفيذ الأمر");
+    if (d.cwd) termSetCwd(d.cwd);
   } catch (e) { out.textContent += "تعذّر تنفيذ الأمر"; }
   out.scrollTop = out.scrollHeight;
   input.focus();
+}
+function termHistoryNav(dir) {
+  const input = $("#term-input");
+  if (!input || !termHistory.length) return;
+  termHistIdx = Math.max(0, Math.min(termHistory.length, termHistIdx + dir));
+  input.value = termHistIdx < termHistory.length ? termHistory[termHistIdx] : "";
 }
 /* ---------- VM screen: live server state ---------- */
 function fmtUptime(sec) {
@@ -1692,6 +1865,7 @@ $("#input").addEventListener("keydown", (e) => {
 });
 $("#input").addEventListener("input", autoGrow);
 $("#btn-attach").addEventListener("click", () => $("#file-input").click());
+bindMicButton();
 $("#agent-mode").addEventListener("change", (e) => {
   agentMode = e.target.checked;
   $("#agent-hint").textContent = agentMode
@@ -1737,7 +1911,11 @@ $("#login-pw").addEventListener("keydown", (e) => { if (e.key === "Enter") revea
 $("#key-pw").addEventListener("keydown", (e) => { if (e.key === "Enter") revealKey(); });
 $("#key-pw-new").addEventListener("keydown", (e) => { if (e.key === "Enter") setKeyPassword(); });
 $("#btn-term-run").addEventListener("click", runTerminal);
-$("#term-input").addEventListener("keydown", (e) => { if (e.key === "Enter") runTerminal(); });
+$("#term-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") runTerminal();
+  else if (e.key === "ArrowUp") { e.preventDefault(); termHistoryNav(-1); }
+  else if (e.key === "ArrowDown") { e.preventDefault(); termHistoryNav(1); }
+});
 $("#btn-vm-refresh").addEventListener("click", loadVm);
 $("#btn-vm-restart-gw").addEventListener("click", () => vmComponentCmd("restart-gateway"));
 $("#btn-vm-stop-gw").addEventListener("click", () => vmComponentCmd("stop-gateway", "إيقاف البوابة يوقف Muse-Claw على كل القنوات. متأكد؟"));
@@ -1747,6 +1925,18 @@ $("#btn-vm-stop-px").addEventListener("click", () => vmComponentCmd("stop-proxy"
 $("#btn-vm-start-px").addEventListener("click", () => vmComponentCmd("start-proxy"));
 $("#btn-vm-restart-br").addEventListener("click", () => vmComponentCmd("restart-bridge", "إعادة تشغيل الجسر هتقطع اتصال التطبيق ~30 ثانية وبعدها هيرجع لوحده. متأكد؟"));
 $("#btn-vm-restart-tn").addEventListener("click", () => vmComponentCmd("restart-tunnel", "إعادة تشغيل النفق هتغيّر عنوان السيرفر — التطبيق هيعيد الاتصال لوحده خلال دقائق. متأكد؟"));
+$("#btn-oc-restart-gw").addEventListener("click", () => vmComponentCmd("restart-gateway"));
+$("#btn-oc-stop-gw").addEventListener("click", () => vmComponentCmd("stop-gateway", "إيقاف البوابة يوقف Muse-Claw على كل القنوات. متأكد؟"));
+$("#btn-oc-start-gw").addEventListener("click", () => vmComponentCmd("start-gateway"));
+$("#btn-oc-restart-px").addEventListener("click", () => vmComponentCmd("restart-proxy"));
+$("#btn-oc-stop-px").addEventListener("click", () => vmComponentCmd("stop-proxy", "إيقاف الوسيط يوقف المحادثة والموديلات. متأكد؟"));
+$("#btn-oc-start-px").addEventListener("click", () => vmComponentCmd("start-proxy"));
+$("#btn-oc-restart-br").addEventListener("click", () => vmComponentCmd("restart-bridge", "إعادة تشغيل الجسر هتقطع اتصال التطبيق ~30 ثانية وبعدها هيرجع لوحده. متأكد؟"));
+$("#btn-oc-restart-tn").addEventListener("click", () => vmComponentCmd("restart-tunnel", "إعادة تشغيل النفق هتغيّر عنوان السيرفر — التطبيق هيعيد الاتصال لوحده خلال دقائق. متأكد؟"));
+$("#btn-oc-models").addEventListener("click", () => { loadUsage().then(openModels); });
+$("#btn-oc-autoswitch").addEventListener("click", activateAutoSwitch);
+$("#btn-oc-health").addEventListener("click", checkHealthNow);
+$("#btn-oc-logs").addEventListener("click", () => { switchTab("control"); setTimeout(() => { const el = $("#log-box"); if (el) el.scrollIntoView({ behavior: "smooth", block: "start" }); }, 100); });
 $("#sheet-close").addEventListener("click", closeSheet);
 $("#sheet-back").addEventListener("click", (e) => { if (e.target.id === "sheet-back") closeSheet(); });
 $("#btn-image").addEventListener("click", () => {

@@ -23,6 +23,7 @@ import android.webkit.RenderProcessGoneDetail
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.PermissionRequest
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -163,6 +164,27 @@ class MainActivity : AppCompatActivity() {
             }
             try { callback.onReceiveValue(results) } catch (_: Throwable) { }
             cameraPhotoUri = null
+        }
+
+    // v1.2.0 (voice notes): in-page MediaRecorder needs the WebView audio
+    // capture grant. One tap opens the system dialog; the pending
+    // PermissionRequest is granted only after the user allows RECORD_AUDIO,
+    // denied otherwise. Only RESOURCE_AUDIO_CAPTURE is ever granted here.
+    private var pendingMicRequest: PermissionRequest? = null
+    private val micPermissionLauncher: ActivityResultLauncher<String> =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            val req = pendingMicRequest
+            pendingMicRequest = null
+            if (granted) {
+                try { req?.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) } catch (_: Throwable) { }
+            } else {
+                try { req?.deny() } catch (_: Throwable) { }
+                Toast.makeText(
+                    this,
+                    "للتسجيل الصوتي: اسمح بالميكروفون من إعدادات التطبيق",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -753,6 +775,33 @@ class MainActivity : AppCompatActivity() {
                         Toast.LENGTH_SHORT
                     ).show()
                     false
+                }
+            }
+
+            // v1.2.0 (voice notes): grant the WebView's audio capture only
+            // for the in-page mic recorder. Video capture is never granted.
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                val req = request ?: return
+                if (!req.resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) {
+                    req.deny()
+                    return
+                }
+                val granted = try {
+                    ContextCompat.checkSelfPermission(
+                        this@MainActivity, Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                } catch (_: Throwable) { false }
+                if (granted) {
+                    req.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+                    return
+                }
+                try { pendingMicRequest?.deny() } catch (_: Throwable) { }
+                pendingMicRequest = req
+                try {
+                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                } catch (_: Throwable) {
+                    pendingMicRequest = null
+                    req.deny()
                 }
             }
         }

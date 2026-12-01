@@ -47,9 +47,10 @@ echo "live URL (tunnel_url.txt): $(cat ~/workspace/android-app/tunnel_url.txt | 
 
 # 1. badging: manifest parses, version 2, launcher activity present
 B=$("$BT/aapt" dump badging "$APK" 2>/dev/null)
-echo "$B" | grep -q "versionCode='11'" && ok "versionCode 11 (1.1.0 native clipboard)" || bad "versionCode is 11"
+echo "$B" | grep -q "versionCode='12'" && ok "versionCode 12 (1.2.0 voice notes)" || bad "versionCode is 12"
 echo "$B" | grep -q "launchable-activity: name='com.museclaw.app.MainActivity'" && ok "launcher activity = MainActivity" || bad "launcher activity present"
 echo "$B" | grep -q "sdkVersion:'26'" && ok "minSdk 26" || bad "minSdk 26"
+echo "$B" | grep -q "uses-permission: name='android.permission.RECORD_AUDIO'" && ok "RECORD_AUDIO in manifest (voice notes)" || bad "RECORD_AUDIO in manifest"
 
 # 2. manifest: no unguarded startup providers / receivers
 # NOTE: aapt2 dump xmltree needs --file; the v1 `aapt dump xmltree` works here.
@@ -69,7 +70,7 @@ for c in "Landroidx/appcompat/app/AppCompatActivity;" "Lcom/museclaw/app/MainAct
   done
   [ "$FOUND" = 1 ] && ok "dex defines $c" || bad "dex defines $c"
 done
-for s in "تعذّر فتح الواجهة" "لالتقاط صورة"; do
+for s in "تعذّر فتح الواجهة" "لالتقاط صورة" "للتسجيل الصوتي"; do
   grep -aq "$s" classes*.dex 2>/dev/null && ok "dex contains fallback string: $s" || bad "dex contains fallback string: $s"
 done
 # v1.1.0: native clipboard bridge (MuseClawClipboard.copy) compiled in.
@@ -103,6 +104,10 @@ done
 SRC=~/workspace/android-app/apk/app/src/main/java/com/museclaw/app/MainActivity.kt
 grep -q "setContentView(R.layout.activity_main)" "$SRC" && grep -q "catch (_: Throwable)" "$SRC" && ok "onCreate: UI first + guarded steps" || bad "onCreate guards"
 grep -q "CAMERA" "$SRC" && ! grep -q "requestMediaPermissions()" "$SRC" && ! grep -q "READ_MEDIA" "$SRC" && ok "permissions: camera-only, picker never blocked" || bad "permissions: camera-only, picker never blocked"
+# v1.2.0: voice notes — mic permission is requested only when the WebView
+# asks for audio capture, and only RESOURCE_AUDIO_CAPTURE is ever granted.
+grep -q "onPermissionRequest" "$SRC" && grep -q "RESOURCE_AUDIO_CAPTURE" "$SRC" && grep -q "micPermissionLauncher" "$SRC" && ok "voice: onPermissionRequest grants audio capture only (mic launcher present)" || bad "voice: onPermissionRequest + mic launcher"
+grep -q "RECORD_AUDIO" "$SRC" && ! grep -q "RESOURCE_VIDEO_CAPTURE" "$SRC" && ok "voice: RECORD_AUDIO only, video capture never granted" || bad "voice: RECORD_AUDIO only"
 grep -q "wv.post" "$SRC" && ok "first load deferred past first frame" || bad "first load deferred"
 grep -q "catch (_: Throwable)" "$SRC" && grep -q "shouldInterceptRequest" "$SRC" && ok "interceptor catches Throwable" || bad "interceptor catches Throwable"
 grep -q "serveo-skip-browser-warning" "$SRC" && ok "documented serveo bypass header sent (verified live)" || bad "serveo bypass header"
