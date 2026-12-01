@@ -144,6 +144,21 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
 .mic-btn.recording{background:#d32f2f;animation:micpulse 1.1s ease-in-out infinite}
 @keyframes micpulse{0%,100%{transform:scale(1)}50%{transform:scale(1.12)}}
 .rec-timer{position:absolute;top:-22px;left:50%;transform:translateX(-50%);background:#d32f2f;color:#fff;font-size:12px;font-weight:700;padding:2px 8px;border-radius:10px;white-space:nowrap}
+/* v1.2.1: pause/resume while recording (WhatsApp-style) */
+.rec-pause-btn{flex:none;width:44px;height:44px;border-radius:50%;border:0;background:#d32f2f;color:#fff;display:flex;align-items:center;justify-content:center;cursor:pointer;box-shadow:var(--shadow);font-size:17px}
+/* v1.2.1: review bar after a recording — play preview, send, re-record, cancel */
+.rec-review{flex:none;display:flex;align-items:center;gap:8px;padding:8px 10px;background:var(--bg2);border-top:1px solid var(--border)}
+.rec-review .rr-btn{flex:none;width:40px;height:40px;border-radius:50%;border:0;background:var(--panel);color:var(--text);display:flex;align-items:center;justify-content:center;cursor:pointer;box-shadow:var(--shadow);font-size:16px}
+.rec-review .rr-btn.rr-send{background:var(--accent);color:#fff;font-size:19px}
+.rec-review .rr-btn.rr-cancel{color:#d32f2f}
+.rec-review .rr-seek{flex:1;accent-color:var(--accent);min-width:0}
+.rec-review .rr-time{font-size:12px;color:var(--muted);white-space:nowrap}
+/* v1.2.1: WhatsApp-style voice-note player — play/pause + seek + speed */
+.vn-player{display:flex;align-items:center;gap:8px;min-width:210px}
+.vn-player .vn-play{flex:none;width:36px;height:36px;border-radius:50%;border:0;background:#25d366;color:#fff;display:flex;align-items:center;justify-content:center;cursor:pointer;font-size:14px}
+.vn-player .vn-seek{flex:1;accent-color:#25d366;min-width:0}
+.vn-player .vn-time{font-size:11.5px;color:var(--muted);white-space:nowrap}
+.vn-player .vn-speed{flex:none;min-width:38px;height:26px;border-radius:13px;border:0;background:rgba(0,0,0,.08);color:var(--text);font-size:12px;font-weight:700;cursor:pointer}
 .attach-btn{width:36px;height:36px;border-radius:50%;color:var(--muted);display:flex;align-items:center;justify-content:center;flex:none}
 .attach-btn:active{background:var(--panel2)}
 .attach-btn svg{width:22px;height:22px}
@@ -313,6 +328,16 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
       <div id="messages"></div>
       <div class="agent-steps" id="agent-steps"><h3>الوكيل شغال…</h3><div id="agent-steps-list"></div><div class="agent-quota" id="agent-quota"></div><div class="confirm-row" id="agent-confirm" style="display:none"></div></div>
       <div class="upload-prog" id="upload-prog"><span id="upload-label"></span><div class="track"><div class="fill" id="upload-fill"></div></div></div>
+      <!-- v1.2.1: review bar after a recording — preview, send, re-record, cancel -->
+      <div class="rec-review" id="rec-review" style="display:none">
+        <button class="rr-btn" id="btn-rr-play" title="تشغيل" aria-label="تشغيل">▶</button>
+        <input type="range" class="rr-seek" id="rr-seek" min="0" max="100" value="0" step="0.1" aria-label="التمرير">
+        <span class="rr-time" id="rr-time">0:00</span>
+        <button class="rr-btn rr-send" id="btn-rr-send" title="إرسال" aria-label="إرسال">✓</button>
+        <button class="rr-btn" id="btn-rr-redo" title="إعادة التسجيل" aria-label="إعادة التسجيل">↻</button>
+        <button class="rr-btn rr-cancel" id="btn-rr-cancel" title="إلغاء" aria-label="إلغاء">✕</button>
+        <audio id="rr-audio" preload="metadata" style="display:none"></audio>
+      </div>
       <div class="composer">
         <div class="box">
           <textarea id="input" rows="1" placeholder="اكتب رسالة…"></textarea>
@@ -320,6 +345,7 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
           </button>
         </div>
+        <button class="rec-pause-btn" id="btn-rec-pause" style="display:none" title="إيقاف مؤقت" aria-label="إيقاف مؤقت / استئناف">⏸</button>
         <button class="mic-btn" id="btn-mic" title="اضغط مطوّل وسجّل رسالة صوتية" aria-label="تسجيل رسالة صوتية">
           <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2z"/></svg>
           <span class="rec-timer" id="rec-timer" style="display:none">0:00</span>
@@ -720,8 +746,9 @@ function linkify(text) {
 function fileHtml(f) {
   const url = f.url;
   // A voice note (recorded mic message or the agent's voice reply) renders
-  // as a WhatsApp-style audio bubble — no file chip, no download link.
-  if (f.voice_note) return `<audio class="att voice-note" src="${esc(url)}" controls preload="metadata"></audio>`;
+  // as a WhatsApp-style audio bubble — play/pause + seek + speed, no file
+  // chip, no download link. The player is wired by bindVoicePlayers().
+  if (f.voice_note) return `<div class="vn-player"><button class="vn-play" aria-label="تشغيل">▶</button><input type="range" class="vn-seek" min="0" max="100" value="0" step="0.1" aria-label="التمرير"><span class="vn-time">0:00</span><button class="vn-speed" aria-label="سرعة التشغيل">1x</button><audio preload="metadata" src="${esc(url)}" style="display:none"></audio></div>`;
   const name = esc(f.name || "ملف");
   const size = fmtBytes(f.size);
   const mime = (f.mime || "").toLowerCase();
@@ -730,6 +757,64 @@ function fileHtml(f) {
   else if (mime.startsWith("video/")) media = `<video class="att" src="${esc(url)}" controls preload="metadata"></video>`;
   else if (mime.startsWith("audio/")) media = `<audio class="att" src="${esc(url)}" controls preload="metadata"></audio>`;
   return `${media}<div class="file-chip"><div class="fic">📄</div><div><div class="fname">${name}</div><div class="fsize">${size}</div></div><a class="dl" href="${esc(url)}?download=1" download>تنزيل</a></div>`;
+}
+/* v1.2.1: WhatsApp-style voice-note player. One audio at a time:
+   starting one pauses every other voice note. Seek scrubs, speed cycles
+   1x → 1.5x → 2x → 1x. Called for every new message node; the
+   incremental renderer leaves untouched nodes alone, so playback state
+   survives the 10 s poll. */
+const VN_SPEEDS = [1, 1.5, 2];
+function bindVoicePlayers(root) {
+  const players = (root || document).querySelectorAll(".vn-player:not([data-bound])");
+  players.forEach((pl) => {
+    pl.dataset.bound = "1";
+    const audio = pl.querySelector("audio");
+    const playBtn = pl.querySelector(".vn-play");
+    const seek = pl.querySelector(".vn-seek");
+    const timeEl = pl.querySelector(".vn-time");
+    const speedBtn = pl.querySelector(".vn-speed");
+    if (!audio || !playBtn || !seek || !timeEl || !speedBtn) return;
+    let seeking = false;
+    let speedIdx = 0;
+    const fmt = () => {
+      const d = audio.duration;
+      const cur = recTimerText(audio.currentTime || 0);
+      timeEl.textContent = (isFinite(d) && d > 0) ? cur + " / " + recTimerText(d) : cur;
+    };
+    audio.addEventListener("loadedmetadata", fmt);
+    audio.addEventListener("timeupdate", () => {
+      if (!seeking && isFinite(audio.duration) && audio.duration > 0) {
+        seek.value = String((audio.currentTime / audio.duration) * 100);
+      }
+      fmt();
+    });
+    audio.addEventListener("ended", () => { playBtn.textContent = "▶"; seek.value = "0"; fmt(); });
+    playBtn.addEventListener("click", () => {
+      if (audio.paused) {
+        document.querySelectorAll(".vn-player audio").forEach((a) => { if (a !== audio && !a.paused) a.pause(); });
+        document.querySelectorAll(".vn-player .vn-play").forEach((b) => { if (b !== playBtn) b.textContent = "▶"; });
+        audio.play().catch(() => {});
+        playBtn.textContent = "⏸";
+      } else {
+        audio.pause();
+        playBtn.textContent = "▶";
+      }
+    });
+    seek.addEventListener("pointerdown", () => { seeking = true; });
+    seek.addEventListener("pointerup", () => { seeking = false; });
+    seek.addEventListener("input", () => {
+      if (isFinite(audio.duration) && audio.duration > 0) {
+        audio.currentTime = (parseFloat(seek.value) / 100) * audio.duration;
+        fmt();
+      }
+    });
+    speedBtn.addEventListener("click", () => {
+      speedIdx = (speedIdx + 1) % VN_SPEEDS.length;
+      audio.playbackRate = VN_SPEEDS[speedIdx];
+      speedBtn.textContent = VN_SPEEDS[speedIdx] + "x";
+    });
+    fmt();
+  });
 }
 /* ---------- messages: incremental render (no full rebuild) ---------- */
 /* The 10 s poll used to destroy + rebuild the WHOLE list on every tick:
@@ -794,6 +879,7 @@ function makeMsgEl(m, animate) {
   const model = m.model ? `<span class="model-tag">${esc(m.model.split("/").pop())}</span>` : "";
   inner += `<div class="mtime">${model}<span>${fmtTime(m.ts)}</span>${ticks}</div>`;
   div.innerHTML = inner;
+  bindVoicePlayers(div);
   return div;
 }
 function trimRendered(box) {
@@ -939,51 +1025,144 @@ function uploadFile(file, caption, opts) {
    asks directly. */
 const MIC_MAX_SEC = 120;
 let recState = null;
+let recPending = null;   // v1.2.1: getUserMedia awaiting the native grant
 function recTimerText(sec) { return Math.floor(sec / 60) + ":" + String(Math.floor(sec % 60)).padStart(2, "0"); }
+function recEffectiveSec(st) {
+  const now = Date.now();
+  let paused = st.pausedTotal || 0;
+  if (st.paused) paused += now - (st.pauseStartedAt || now);
+  return Math.max(0, (now - st.startedAt - paused) / 1000);
+}
 async function micStart(e) {
   if (e) e.preventDefault();
-  if (recState) return;
+  if (recState || recPending) return;
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { toast("التسجيل الصوتي مش متاح في المتصفح ده"); return; }
+  recPending = { cancelled: false };
   let stream;
   try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
-  catch (err) { toast("تعذّر الوصول للميكروفون — فعّل إذن الميكروفون من إعدادات التطبيق"); return; }
+  catch (err) { recPending = null; toast("تعذّر الوصول للميكروفون — فعّل إذن الميكروفون من إعدادات التطبيق"); return; }
+  // v1.2.1: the hold may have ended while the native permission dialog
+  // was open — never start a runaway recording nobody is speaking into.
+  if (!recPending || recPending.cancelled) { stream.getTracks().forEach(t => t.stop()); recPending = null; return; }
+  recPending = null;
   const mime = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus"].find(t => { try { return MediaRecorder.isTypeSupported(t); } catch (_) { return false; } }) || "";
   let recorder;
   try { recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined); }
   catch (err) { stream.getTracks().forEach(t => t.stop()); toast("تعذّر بدء التسجيل"); return; }
   const chunks = [];
   recorder.ondataavailable = (ev) => { if (ev.data && ev.data.size) chunks.push(ev.data); };
-  const btn = $("#btn-mic"), timer = $("#rec-timer");
+  const btn = $("#btn-mic"), timer = $("#rec-timer"), pauseBtn = $("#btn-rec-pause");
   btn.classList.add("recording");
   timer.style.display = "";
+  if (pauseBtn) { pauseBtn.style.display = ""; pauseBtn.textContent = "⏸"; pauseBtn.title = "إيقاف مؤقت"; }
   const startedAt = Date.now();
   const tick = setInterval(() => {
-    const sec = (Date.now() - startedAt) / 1000;
+    const st = recState; if (!st) { clearInterval(tick); return; }
+    const sec = recEffectiveSec(st);
     timer.textContent = recTimerText(sec);
     if (sec >= MIC_MAX_SEC) micStop(true);
   }, 250);
-  recState = { recorder, chunks, stream, tick, startedAt };
+  recState = { recorder, chunks, stream, tick, startedAt, paused: false, pausedTotal: 0, pauseStartedAt: 0 };
   recorder.start(250);
 }
 function micStop(send) {
+  // v1.2.1: released before the grant landed — cancel the pending start.
+  if (recPending) { recPending.cancelled = true; recPending = null; return; }
   if (!recState) return;
   const st = recState; recState = null;
   clearInterval(st.tick);
   $("#btn-mic").classList.remove("recording");
   $("#rec-timer").style.display = "none";
-  const durSec = (Date.now() - st.startedAt) / 1000;
-  st.recorder.onstop = async () => {
+  const pauseBtn = $("#btn-rec-pause");
+  if (pauseBtn) pauseBtn.style.display = "none";
+  const durSec = recEffectiveSec(st);
+  st.recorder.onstop = () => {
     st.stream.getTracks().forEach(t => t.stop());
     if (!send || durSec < 1) { if (send) toast("التسجيل قصير جداً — اضغط مطوّل أكتر من ثانية"); return; }
     const blob = new Blob(st.chunks, { type: st.recorder.mimeType || "audio/webm" });
-    const file = new File([blob], "voice-note-" + Date.now() + ".webm", { type: blob.type });
-    try {
-      const d = await uploadFile(file, "", { voiceNote: true });
-      startVoiceJob(d.file.id);
-      loadMessages();
-    } catch (err) { toast("تعذّر رفع الرسالة الصوتية"); }
+    enterReview(blob, durSec);
   };
   try { st.recorder.stop(); } catch (_) { st.stream.getTracks().forEach(t => t.stop()); }
+}
+function toggleRecPause() {
+  const st = recState;
+  if (!st) return;
+  try {
+    if (st.recorder.state === "recording" && typeof st.recorder.pause === "function") {
+      st.recorder.pause();
+      st.paused = true;
+      st.pauseStartedAt = Date.now();
+      const b = $("#btn-rec-pause"); if (b) { b.textContent = "▶"; b.title = "استئناف"; }
+    } else if (st.recorder.state === "paused" && typeof st.recorder.resume === "function") {
+      st.recorder.resume();
+      st.pausedTotal += Date.now() - (st.pauseStartedAt || Date.now());
+      st.paused = false;
+      const b = $("#btn-rec-pause"); if (b) { b.textContent = "⏸"; b.title = "إيقاف مؤقت"; }
+    }
+  } catch (_) { /* pause unsupported — recording continues */ }
+}
+/* ---- v1.2.1 review bar: preview, send, re-record, cancel ---- */
+let reviewBlob = null;
+let reviewUrl = null;
+function reviewCleanup() {
+  const a = $("#rr-audio");
+  if (a) { try { a.pause(); } catch (_) {} a.removeAttribute("src"); a.load(); }
+  if (reviewUrl) { try { URL.revokeObjectURL(reviewUrl); } catch (_) {} reviewUrl = null; }
+  reviewBlob = null;
+  const bar = $("#rec-review"); if (bar) bar.style.display = "none";
+  const playBtn = $("#btn-rr-play"); if (playBtn) playBtn.textContent = "▶";
+  const seek = $("#rr-seek"); if (seek) seek.value = "0";
+  const timeEl = $("#rr-time"); if (timeEl) timeEl.textContent = "0:00";
+}
+function enterReview(blob, durSec) {
+  reviewCleanup();
+  reviewBlob = blob;
+  reviewUrl = URL.createObjectURL(blob);
+  const a = $("#rr-audio");
+  if (a) a.src = reviewUrl;
+  const timeEl = $("#rr-time"); if (timeEl) timeEl.textContent = recTimerText(durSec);
+  const bar = $("#rec-review"); if (bar) bar.style.display = "";
+}
+async function sendReview() {
+  if (!reviewBlob) return;
+  const blob = reviewBlob;
+  const file = new File([blob], "voice-note-" + Date.now() + ".webm", { type: blob.type });
+  reviewCleanup();
+  try {
+    const d = await uploadFile(file, "", { voiceNote: true });
+    startVoiceJob(d.file.id);
+    loadMessages();
+  } catch (err) { toast("تعذّر رفع الرسالة الصوتية"); }
+}
+function redoReview() {
+  reviewCleanup();
+  micStart(null);
+}
+function cancelReview() { reviewCleanup(); }
+function bindRecReview() {
+  const pauseBtn = $("#btn-rec-pause");
+  if (pauseBtn) pauseBtn.addEventListener("click", (e) => { e.preventDefault(); toggleRecPause(); });
+  const playBtn = $("#btn-rr-play"), seek = $("#rr-seek"), sendBtn = $("#btn-rr-send"),
+        redoBtn = $("#btn-rr-redo"), cancelBtn = $("#btn-rr-cancel"), audio = $("#rr-audio");
+  if (playBtn && audio) playBtn.addEventListener("click", () => {
+    if (audio.paused) { audio.play().catch(() => {}); playBtn.textContent = "⏸"; }
+    else { audio.pause(); playBtn.textContent = "▶"; }
+  });
+  if (audio) {
+    audio.addEventListener("timeupdate", () => {
+      if (isFinite(audio.duration) && audio.duration > 0) {
+        if (seek) seek.value = String((audio.currentTime / audio.duration) * 100);
+        const t = $("#rr-time"); if (t) t.textContent = recTimerText(audio.currentTime) + " / " + recTimerText(audio.duration);
+      }
+    });
+    audio.addEventListener("ended", () => { if (playBtn) playBtn.textContent = "▶"; if (seek) seek.value = "0"; });
+  }
+  if (seek && audio) seek.addEventListener("input", () => {
+    if (isFinite(audio.duration) && audio.duration > 0) audio.currentTime = (parseFloat(seek.value) / 100) * audio.duration;
+  });
+  if (sendBtn) sendBtn.addEventListener("click", sendReview);
+  if (redoBtn) redoBtn.addEventListener("click", redoReview);
+  if (cancelBtn) cancelBtn.addEventListener("click", cancelReview);
 }
 async function startVoiceJob(fileId) {
   try {
@@ -1866,6 +2045,7 @@ $("#input").addEventListener("keydown", (e) => {
 $("#input").addEventListener("input", autoGrow);
 $("#btn-attach").addEventListener("click", () => $("#file-input").click());
 bindMicButton();
+bindRecReview();
 $("#agent-mode").addEventListener("change", (e) => {
   agentMode = e.target.checked;
   $("#agent-hint").textContent = agentMode

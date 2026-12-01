@@ -168,17 +168,31 @@ class MainActivity : AppCompatActivity() {
 
     // v1.2.0 (voice notes): in-page MediaRecorder needs the WebView audio
     // capture grant. One tap opens the system dialog; the pending
-    // PermissionRequest is granted only after the user allows RECORD_AUDIO,
+    // PermissionRequests are granted only after the user allows RECORD_AUDIO,
     // denied otherwise. Only RESOURCE_AUDIO_CAPTURE is ever granted here.
-    private var pendingMicRequest: PermissionRequest? = null
+    // v1.2.1 FIX (mic asked again + silent recording): the WebView can
+    // fire onPermissionRequest a second time while the system dialog is
+    // still open (second hold, re-ask). The old code DENIED the first
+    // pending request and launched the dialog a second time — Android drops
+    // the duplicate launch, so the first getUserMedia rejected (recording
+    // heard nothing) and the next hold re-prompted. Now pending requests
+    // QUEUE: none is ever denied for a new arrival, the dialog launches
+    // exactly once, and its result grants/denies every queued request.
+    private val pendingMicRequests = mutableListOf<PermissionRequest>()
+    private var micDialogShowing = false
     private val micPermissionLauncher: ActivityResultLauncher<String> =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            val req = pendingMicRequest
-            pendingMicRequest = null
+            micDialogShowing = false
+            val reqs = pendingMicRequests.toList()
+            pendingMicRequests.clear()
             if (granted) {
-                try { req?.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) } catch (_: Throwable) { }
+                for (req in reqs) {
+                    try { req.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) } catch (_: Throwable) { }
+                }
             } else {
-                try { req?.deny() } catch (_: Throwable) { }
+                for (req in reqs) {
+                    try { req.deny() } catch (_: Throwable) { }
+                }
                 Toast.makeText(
                     this,
                     "للتسجيل الصوتي: اسمح بالميكروفون من إعدادات التطبيق",
@@ -795,12 +809,16 @@ class MainActivity : AppCompatActivity() {
                     req.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
                     return
                 }
-                try { pendingMicRequest?.deny() } catch (_: Throwable) { }
-                pendingMicRequest = req
+                // v1.2.1: queue — never deny a pending request because a
+                // new one arrived, and never launch the dialog twice.
+                if (!pendingMicRequests.contains(req)) pendingMicRequests.add(req)
+                if (micDialogShowing) return
+                micDialogShowing = true
                 try {
                     micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                 } catch (_: Throwable) {
-                    pendingMicRequest = null
+                    micDialogShowing = false
+                    pendingMicRequests.clear()
                     req.deny()
                 }
             }
