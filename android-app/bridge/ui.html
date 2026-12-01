@@ -2071,20 +2071,41 @@ async function checkHealthNow() {
   } catch (e) { toast("تعذّر تنفيذ الفحص"); }
   if (btn) btn.disabled = false;
 }
+let lastQrMtime = null;
+let autoQrTried = false;
 function renderQr(qr) {
   if (!qr) return;
   const state = $("#qr-state"), img = $("#qr-img"), hint = $("#qr-hint");
   if (qr.linked) {
     state.textContent = "✅ مربوط — واتساب متصل مباشرة"; state.className = "pill";
     img.style.display = "none"; hint.textContent = "";
+    lastQrMtime = null; autoQrTried = false;
   } else if (qr.running) {
     state.textContent = "⏳ كود شغال — امسح بسرعة"; state.className = "pill gold";
     img.style.display = "block";
-    img.src = "/api/qr/image?t=" + (qr.pngMtime || Date.now());
+    // Swap the image only the moment the server QR changes (pngMtime),
+    // so the screen tracks the source QR second by second without flicker.
+    if (qr.pngMtime != null && qr.pngMtime !== lastQrMtime) {
+      img.src = "/api/qr/image?t=" + qr.pngMtime;
+      lastQrMtime = qr.pngMtime;
+    }
     hint.textContent = qr.qrAgeSec != null ? `عمر الكود الحالي: ${qr.qrAgeSec} ثانية (بيتجدد كل ~٢٠ ثانية)` : "";
+    if (qr.qrAgeSec != null && qr.qrAgeSec < 60) autoQrTried = false;
   } else {
-    state.textContent = "غير مربوط"; state.className = "pill grey";
-    img.style.display = "none"; hint.textContent = "دوس «كود QR جديد» وابدأ الربط.";
+    // Not running: keep the last QR visible (never a blank screen) but
+    // mark it expired, and try ONE automatic restart per stale episode.
+    state.textContent = "الكود انتهى"; state.className = "pill grey";
+    if (qr.pngMtime != null) {
+      img.style.display = "block";
+      if (qr.pngMtime !== lastQrMtime) { img.src = "/api/qr/image?t=" + qr.pngMtime; lastQrMtime = qr.pngMtime; }
+      hint.textContent = qr.qrAgeSec != null ? `الكود ده عمره ${qr.qrAgeSec} ثانية — منتهي. ${autoQrTried ? "دوس «كود QR جديد»." : "بيولّد كود جديد…"}` : "دوس «كود QR جديد».";
+    } else {
+      img.style.display = "none"; hint.textContent = "دوس «كود QR جديد» وابدأ الربط.";
+    }
+    if (!autoQrTried && qr.qrAgeSec != null && qr.qrAgeSec > 75) {
+      autoQrTried = true;
+      api("/api/server", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ command: "qr" }) }).catch(() => {});
+    }
   }
 }
 async function serverCmd(cmd, confirmMsg) {
@@ -2407,7 +2428,7 @@ function boot() {
   qrPoll = setInterval(() => {
     if (!$("#view-control").classList.contains("active")) return;
     api("/api/qr/status").then((d) => renderQr(d)).catch(() => {});
-  }, 5000);
+  }, 1000);
 }
 if (!token) showGate(); else boot();
 </script>
