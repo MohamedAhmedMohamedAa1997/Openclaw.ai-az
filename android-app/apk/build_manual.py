@@ -123,8 +123,8 @@ def main():
             "--auto-add-overlay",
             "--min-sdk-version", "26",
             "--target-sdk-version", "34",
-            "--version-code", "17",
-            "--version-name", "1.2.5",
+            "--version-code", "18",
+            "--version-name", "1.2.6",
             "--java", os.path.join(BUILD, "gen"),
             "-o", base_apk]
     for pkg in sorted(set(lib_packages)):

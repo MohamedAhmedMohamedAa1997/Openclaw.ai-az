@@ -3518,7 +3518,26 @@ def qr_state() -> dict:
     running = False
     rc, out, _ = run(["pgrep", "-f", "whatsapp_qr.mjs"], timeout=5)
     running = rc == 0 and bool(out.strip())
-    linked = (HOME / ".openclaw" / "credentials" / "whatsapp" / "default" / "creds.json").exists()
+    # linked = creds exist AND the QR log's last connection outcome is LINKED.
+    # creds.json alone is NOT proof of a live session: it survives failed
+    # attempts and dead sessions (515/401), so the app used to show "مربوط"
+    # with no live session — and renderQr() then hid the QR image entirely.
+    # The log is the authority: the script writes "LINKED self=..." on a
+    # successful open and "LOGGED_OUT"/"CONNECTION_CLOSED_RETRYING" on a close.
+    creds = (HOME / ".openclaw" / "credentials" / "whatsapp" / "default" / "creds.json").exists()
+    linked = False
+    if creds:
+        try:
+            tail = QR_LOG.read_text(encoding="utf-8", errors="ignore").splitlines()[-200:]
+        except Exception:
+            tail = []
+        last = None
+        for line in tail:
+            if line.startswith("LINKED"):
+                last = "linked"
+            elif "LOGGED_OUT" in line or "CONNECTION_CLOSED_RETRYING" in line:
+                last = "closed"
+        linked = last == "linked"
     png_mtime = None
     try:
         png_mtime = int(QR_PNG.stat().st_mtime)
