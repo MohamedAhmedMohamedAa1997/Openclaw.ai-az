@@ -21,18 +21,18 @@ Two modes, both print exactly one JSON object on stdout:
             the gateway's own config schema accepts, and the mechanism by
             which the gateway fails over to the next model on its own
             when one errors or runs out of quota. SAFETY RULE: the
-            primary must be a free model, and by default every fallback
-            must be free too (in the live catalog's ":free" set; if the
-            catalog is unreachable, the ":free" suffix alone decides). A
-            paid model is refused — nothing on this server may ever cost
-            money. EXCEPTION (user order 2026-12-01, gateway auto-switch
-            chain): when the caller passes "allow_paid_fallbacks": true,
-            paid models may appear in the FALLBACKS only (free first,
-            then paid, in caller order) and the 32-cap is lifted. The
-            primary must still be free. This spends nothing: a paid
-            fallback only answers if the account already has paid
-            balance (currently $0, so paid fallbacks fail with 402 and
-            the chain moves on). Never top up, never buy credits.
+            server itself never buys anything and never tops up — the
+            user tops up his own OpenRouter account himself. A paid
+            model only answers if the account already holds paid
+            balance; with no balance it fails with 402 and the chain
+            moves on. Since the user topped up (2026-12-01) and asked
+            for paid models to be usable, a paid model may be the
+            PRIMARY when he chooses it explicitly, and paid models may
+            appear in the fallbacks. EXCEPTION (user order 2026-12-01,
+            gateway auto-switch chain): when the caller passes
+            "allow_paid_fallbacks": true, paid models may appear in
+            the FALLBACKS (free first, then paid, in caller order)
+            and the 32-cap is lifted.
             Prints {"ok": true, ...} or {"ok": false, "error": "..."}.
 
 OPENCLAW_CONFIG_PATH overrides the config path (testing only).
@@ -203,28 +203,27 @@ def do_apply() -> None:
     primary = str(payload.get("primary") or "")
     fallbacks = [str(f) for f in (payload.get("fallbacks") or [])]
     catalog = fetch_models()
-    free_ids = {
-        str(m.get("id")) for m in catalog if str(m.get("id", "")).endswith(":free")
-    }
+    known = {str(m.get("id")) for m in catalog}
 
-    def is_free(model_id: str) -> bool:
-        if free_ids:
-            return model_id in free_ids
-        return model_id.endswith(":free")
-
-    # All-models chain (gateway auto-switch, user order 2026-12-01): when
-    # the caller passes allow_paid_fallbacks, paid models may appear in
-    # the FALLBACKS (free first, then paid, in caller order) and the
-    # 32-cap is lifted. The PRIMARY must still be free. Without the flag,
-    # behavior is unchanged: free-only, cap 32.
+    # Paid models (user order 2026-12-01 — he topped up his own
+    # OpenRouter account and asked for paid models to be usable):
+    # the PRIMARY may be paid when he chooses it explicitly, and
+    # paid models may appear in the FALLBACKS. A paid model only
+    # answers if the account already has paid balance; with no
+    # balance it fails with 402 and the chain moves on. The server
+    # itself never buys or tops up. The allow_paid_fallbacks flag
+    # (all-models auto-switch chain) still lifts the 32-cap.
     allow_paid = bool(payload.get("allow_paid_fallbacks"))
-    if not primary or not is_free(primary):
-        print(json.dumps({"ok": False, "error": "primary-not-free"}))
+    if not primary:
+        print(json.dumps({"ok": False, "error": "primary-missing"}))
+        return
+    if known and primary not in known:
+        print(json.dumps({"ok": False, "error": "primary-unknown"}))
         return
     cap = 1000 if allow_paid else 32
     clean: list[str] = []
     for fb in fallbacks:
-        if fb != primary and fb not in clean and (allow_paid or is_free(fb)):
+        if fb != primary and fb not in clean:
             clean.append(fb)
         if len(clean) >= cap:
             break

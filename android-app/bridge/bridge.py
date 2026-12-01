@@ -80,9 +80,11 @@ Security rules (never break these):
     the proxy per chat request over loopback only. On bridge restart the
     memory copy is gone and chat falls back to the surrogate key; the app's
     local copy on the phone re-applies it with one tap.
-  * Paid models are never usable: chat only tries ":free" models and the
-    model-plan apply refuses anything else (enforced here AND by
-    page_openrouter.py).
+  * Paid models are usable only when the user chooses one explicitly
+    (he topped up his own OpenRouter account 2026-12-01 and asked for
+    them); a paid model only answers if the account has paid balance,
+    otherwise it 402s and the chain moves on. The server itself never
+    buys or tops up (enforced here AND by page_openrouter.py).
   * Request logs contain method + path only — never query strings, headers,
     or bodies.
 """
@@ -842,11 +844,12 @@ def chat_order(state: dict) -> list:
 def all_models_order(state: dict) -> list:
     """Full auto-switch chain (v1.2.0): every FREE model first (chat_order),
     then every PAID model in live-catalog order. Paid models are only
-    TRIED, never paid for: with $0 paid balance they answer 402 and the
-    chain moves on. No billing, top-up or purchase call exists anywhere —
-    a paid model can only answer if the account already holds paid balance.
-    The source is the LIVE catalog in state (disk cache is only the
-    unreachable-fallback); manual selection stays free-only (apply guard)."""
+    TRIED: with no paid balance they answer 402 and the chain moves on.
+    No billing, top-up or purchase call exists anywhere — a paid model
+    can only answer if the account already holds paid balance (the user
+    topped up his own account 2026-12-01). The source is the LIVE
+    catalog in state (disk cache is only the unreachable-fallback);
+    manual selection accepts a paid primary when he chooses it."""
     ordered = chat_order(state)
     seen = set(ordered)
     paid = [m["id"] for m in state.get("models", [])
@@ -1698,9 +1701,9 @@ def _exec_run_terminal(args):
 
 def _exec_apply_model(args):
     primary = str(args.get("primary") or "").strip()
-    if not primary.endswith(":free"):
-        return {"ok": False, "error": "الموديلات المدفوعة مرفوضة — مجاني فقط."}
-    fallbacks = [str(f) for f in (args.get("fallbacks") or []) if str(f).endswith(":free")]
+    if not primary:
+        return {"ok": False, "error": "مفيش موديل محدد."}
+    fallbacks = [str(f) for f in (args.get("fallbacks") or [])]
     rc, out, err = run([sys.executable, str(BIN / "page_openrouter.py"), "apply"],
                        timeout=90,
                        input_text=json.dumps({"primary": primary, "fallbacks": fallbacks}))
@@ -3200,7 +3203,7 @@ AGENT_TOOL_DEFS = [
          "action": {"type": "string", "description": "restart أو stop أو start"}}, ["component"]),
     _fn("request_run_terminal", "اقترح تنفيذ أمر تيرمينال — ينفذ فقط بعد تأكيد محمد.",
         {"command": {"type": "string"}}, ["command"]),
-    _fn("request_apply_model", "اقترح تبديل الموديل الأساسي (مجاني فقط) — ينفذ فقط بعد تأكيد محمد.",
+    _fn("request_apply_model", "اقترح تبديل الموديل الأساسي (مدفوع أو مجاني — المدفوع بيستهلك من رصيدك) — ينفذ فقط بعد تأكيد محمد.",
         {"primary": {"type": "string"}, "fallbacks": {"type": "array", "items": {"type": "string"}}}, ["primary"]),
     _fn("describe_image", "صِف صورة مرفقة في الشات (أو افهم محتواها) — بالنموذج البصري المجاني.",
         {"file_id": {"type": "string", "description": "معرف الملف المرفق"},
@@ -3465,17 +3468,16 @@ def _apply_chain_plan(primary: str, fallbacks: list) -> dict:
     """Write the full auto-switch chain plan into the gateway config
     (primary + fallbacks, paid allowed) — the same nodes do_apply() writes,
     same atomic replace. Used ONLY by the auto-switch button (chain=true);
-    manual selection goes through do_apply and stays free-only. Validates
-    every id against the live catalog first; the primary must be free."""
+    manual selection goes through do_apply. Validates every id against the
+    live catalog first; the primary may be paid when the user chose it."""
     try:
         catalog = get_models_catalog()
         ids = {str(m.get("id")) for m in catalog.get("models", [])
                if isinstance(m.get("id"), str)}
-        free_ids = {i for i in ids if i.endswith(":free")}
     except Exception:
         return {"ok": False, "error": "catalog-unavailable"}
-    if primary not in free_ids:
-        return {"ok": False, "error": "primary-not-free"}
+    if primary not in ids:
+        return {"ok": False, "error": "primary-unknown"}
     clean = []
     for fb in fallbacks:
         fb = str(fb)
@@ -4256,8 +4258,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if payload.get("chain") is True:
                 # Auto-switch button: write the FULL chain plan (free first,
-                # then paid) into the gateway config. Manual "use now" never
-                # sets chain and stays free-only via do_apply below.
+                # then paid) into the gateway config. Manual "use now" goes
+                # through do_apply below, which accepts a paid primary when
+                # the user chooses it explicitly.
                 result = _apply_chain_plan(
                     str(payload["primary"]),
                     [str(f) for f in (payload.get("fallbacks") or [])],

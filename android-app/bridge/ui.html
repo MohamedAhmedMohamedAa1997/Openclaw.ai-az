@@ -373,7 +373,7 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
 
       <div class="card">
         <h2>التوكن والموديلات</h2>
-        <div class="sub">كل موديلات OpenRouter — المجانية أولاً (الأقل استخداماً أولاً)، والتبديل التلقائي بيجرّب المدفوعة بس لو المجانية خلصت — ومن غير أي دفع</div>
+        <div class="sub">كل موديلات OpenRouter — المجانية أولاً (الأقل استخداماً أولاً)، والمدفوعة بتستهلك من رصيدك لما تشتغل؛ التبديل التلقائي بيجرّب المدفوعة بس لو المجانية خلصت</div>
         <div id="account-box" class="mt12"></div>
         <div id="model-summary" class="muted"></div>
         <div class="btn-row mt12">
@@ -1605,7 +1605,7 @@ function modelRowHtml(m, isFree) {
   const used = counts[m.id]?.attempts || 0;
   const cur = m.id === currentPrimary ? ` <span class="pill">الحالي</span>` : "";
   if (isFree) return `<div class="model-row"><div class="mi"><div class="mn">${esc(m.name || m.id)}${cur}</div><div class="ms">${esc(m.id)}</div>${modelDetails(m)}</div><span class="use">${used} طلب</span><button class="btn ghost" data-use="${esc(m.id)}">استخدمه دلوقتي</button></div>`;
-  return `<div class="model-row"><div class="mi"><div class="mn">${esc(m.name || m.id)}</div><div class="ms">${esc(m.id)}</div>${modelDetails(m)}</div><span class="lock">🔒 مدفوع</span></div>`;
+  return `<div class="model-row"><div class="mi"><div class="mn">${esc(m.name || m.id)} <span class="pill">مدفوع</span>${cur}</div><div class="ms">${esc(m.id)}</div>${modelDetails(m)}</div><span class="use">${used} طلب</span><button class="btn ghost" data-use="${esc(m.id)}">استخدمه دلوقتي</button></div>`;
 }
 function bindModelUseButtons() {
   document.querySelectorAll("#model-rows [data-use]").forEach((b) => b.addEventListener("click", async () => {
@@ -1629,7 +1629,7 @@ function renderModelRows() {
   let html = "";
   for (const m of free) html += modelRowHtml(m, true);
   if (paid.length) {
-    html += `<div class="muted mt12">موديلات مدفوعة (${paid.length}) — مقفولة للاختيار اليدوي؛ التبديل التلقائي بيجرّبها بس لو المجانية خلصت، ومن غير أي دفع:</div>`;
+    html += `<div class="muted mt12">موديلات مدفوعة (${paid.length}) — اختيارها بيستهلك من رصيدك المدفوع:</div>`;
     for (const m of paid) html += modelRowHtml(m, false);
   }
   if (!free.length && !paid.length) html = `<div class="empty">مفيش موديلات مطابقة لـ «${esc(q)}» — امسح البحث عشان ترجع القايمة كاملة.</div>`;
