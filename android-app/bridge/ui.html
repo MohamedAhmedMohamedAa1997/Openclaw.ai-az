@@ -88,6 +88,31 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
 }
 .day-sep{align-self:center;background:var(--panel);color:var(--muted);font-size:12px;padding:4px 12px;border-radius:8px;box-shadow:var(--shadow);margin:6px 0}
 .msg{max-width:82%;padding:7px 10px 5px;border-radius:14px;box-shadow:var(--shadow);position:relative;word-break:break-word;content-visibility:auto;contain-intrinsic-size:auto 64px}
+/* ---------- agent mode ---------- */
+.agent-bar{flex:none;display:flex;align-items:center;gap:10px;padding:8px 14px;background:var(--panel);border-bottom:1px solid var(--border);font-size:13px;color:var(--text2)}
+.agent-toggle{display:flex;align-items:center;gap:6px;cursor:pointer;font-weight:600;color:var(--text)}
+.agent-toggle input{accent-color:var(--accent);width:16px;height:16px}
+.agent-hint{flex:1;color:var(--muted);font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.agent-steps{flex:none;margin:8px 12px 0;background:var(--panel);border:1px solid var(--border);border-radius:var(--r-md);box-shadow:var(--shadow);padding:10px 12px;font-size:13.5px;display:none}
+.agent-steps.show{display:block}
+.agent-steps h3{margin:0 0 6px;font-size:13.5px;color:var(--text)}
+.astep{display:flex;gap:8px;align-items:flex-start;padding:3px 0;color:var(--text2);line-height:1.5}
+.astep .st{flex:none;width:20px;text-align:center}
+.astep.done{color:var(--text)}
+.astep.error{color:var(--red)}
+.astep .det{color:var(--muted);font-size:12px}
+.agent-quota{margin-top:6px;padding-top:6px;border-top:1px solid var(--border);font-size:12px;color:var(--muted)}
+.confirm-row{display:flex;gap:8px;margin-top:8px}
+.confirm-btn{flex:1;padding:9px;border:none;border-radius:10px;font-size:14px;font-weight:700;cursor:pointer}
+.confirm-btn.yes{background:var(--accent);color:#fff}
+.confirm-btn.no{background:var(--red-bg);color:var(--red)}
+/* ---------- box messages (text / code with copy) ---------- */
+.box-msg{background:var(--panel2);border:1px solid var(--border2);border-radius:10px;overflow:hidden;margin:2px 0}
+.box-head{display:flex;align-items:center;gap:8px;padding:6px 10px;background:var(--panel);border-bottom:1px solid var(--border);font-size:12.5px;font-weight:700;color:var(--text)}
+.box-head .lang{color:var(--muted);font-weight:400}
+.box-head .copy-btn{margin-inline-start:auto;padding:4px 10px;border:1px solid var(--border2);border-radius:8px;background:var(--panel);color:var(--accent);font-size:12.5px;font-weight:700;cursor:pointer}
+.box-body{padding:10px 12px;max-height:320px;overflow:auto;white-space:pre-wrap;word-break:break-word;font-size:14px;line-height:1.7;color:var(--text)}
+.box-body.code{font-family:ui-monospace,Consolas,Menlo,monospace;font-size:13px;line-height:1.6;direction:ltr;text-align:left}
 .msg.new{animation:pop .18s ease}
 @keyframes pop{from{opacity:0;transform:translateY(4px) scale(.98)}to{opacity:1;transform:none}}
 .msg.out{align-self:flex-start;background:var(--outgoing);border-start-start-radius:4px}
@@ -271,7 +296,12 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
   <main>
     <!-- ================= Chat ================= -->
     <section class="view active" id="view-chat">
+      <div class="agent-bar">
+        <label class="agent-toggle"><input type="checkbox" id="agent-mode"> <span>وضع الوكيل</span></label>
+        <span class="agent-hint" id="agent-hint">شات عادي — فعّل وضع الوكيل عشان ينفذ مهام بالأدوات</span>
+      </div>
       <div id="messages"></div>
+      <div class="agent-steps" id="agent-steps"><h3>الوكيل شغال…</h3><div id="agent-steps-list"></div><div class="agent-quota" id="agent-quota"></div><div class="confirm-row" id="agent-confirm" style="display:none"></div></div>
       <div class="upload-prog" id="upload-prog"><span id="upload-label"></span><div class="track"><div class="fill" id="upload-fill"></div></div></div>
       <div class="composer">
         <div class="box">
@@ -675,12 +705,45 @@ function makeDaySep(day) {
   sep.className = "day-sep"; sep.textContent = day; sep.dataset.day = day;
   return sep;
 }
+const __boxContents = {};
+function copyText(text, btn) {
+  const done = () => { if (btn) { const old = btn.textContent; btn.textContent = "تم النسخ ✓"; setTimeout(() => btn.textContent = old, 1600); } };
+  const fail = () => { if (btn) toast("تعذّر النسخ"); };
+  try {
+    if (window.MuseClawClipboard && window.MuseClawClipboard.copy) { window.MuseClawClipboard.copy(text); done(); return; }
+  } catch (e) { /* fall through */ }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done, () => {
+      const ta = document.createElement("textarea");
+      ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+      document.body.appendChild(ta); ta.select();
+      try { document.execCommand("copy"); done(); } catch (e) { fail(); }
+      ta.remove();
+    });
+    return;
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+  document.body.appendChild(ta); ta.select();
+  try { document.execCommand("copy"); done(); } catch (e) { fail(); }
+  ta.remove();
+}
+function copyBox(id, btn) { const c = __boxContents[id]; if (c != null) copyText(c, btn); }
+function boxHtml(m) {
+  const b = m.box || {};
+  const id = m.id || ("box-" + Math.random().toString(36).slice(2));
+  __boxContents[id] = b.content || "";
+  const lang = b.language ? `<span class="lang">${esc(b.language)}</span>` : "";
+  const title = esc(b.title || (b.type === "code" ? "كود" : "نص"));
+  return `<div class="box-msg"><div class="box-head"><span>${title}</span>${lang}<button class="copy-btn" onclick="copyBox('${id}', this)">نسخ</button></div><div class="box-body ${b.type === "code" ? "code" : ""}">${esc(b.content || "")}</div></div>`;
+}
 function makeMsgEl(m, animate) {
   const div = document.createElement("div");
   div.className = "msg " + (m.role === "user" ? "out" : "in") + (animate ? " new" : "");
   div.dataset.mid = msgKey(m);
   div.dataset.day = fmtDay(m.ts) || "";
   let inner = "";
+  if (m.kind === "box" && m.box) inner += boxHtml(m);
   if (m.kind === "file" && m.file) inner += fileHtml(m.file);
   if (m.text) inner += `<div class="mtext">${linkify(m.text)}</div>`;
   const ticks = m.role === "user" ? `<span class="ticks">✓✓</span>` : "";
@@ -771,6 +834,7 @@ async function sendText() {
   const text = input.value.trim();
   if (!text) return;
   input.value = ""; autoGrow();
+  if (agentMode) { startAgentJob(text); return; }
   $("#btn-send").disabled = true;
   typingOn();
   try {
@@ -817,6 +881,63 @@ function uploadFile(file, caption) {
     xhr.onerror = () => { prog.style.display = "none"; reject(new Error("network error")); };
     xhr.send(fd);
   });
+}
+
+/* ---------- agent mode ---------- */
+let agentMode = false;
+let agentJobId = null;
+let agentPollTimer = null;
+const STEP_ICON = {running:"⏳", done:"✓", error:"❌", waiting:"⏸️", refused:"🚫"};
+function agentStepsHide() {
+  $("#agent-steps").classList.remove("show");
+  $("#agent-steps-list").innerHTML = ""; $("#agent-quota").textContent = "";
+  const c = $("#agent-confirm"); c.style.display = "none"; c.innerHTML = "";
+}
+function renderAgentSteps(job) {
+  $("#agent-steps").classList.add("show");
+  $("#agent-steps-list").innerHTML = (job.steps || []).map(s =>
+    `<div class="astep ${s.status}"><span class="st">${STEP_ICON[s.status] || "•"}</span><div><div>${esc(s.label)}</div>${s.detail ? `<div class="det">${esc(s.detail)}</div>` : ""}</div></div>`).join("");
+  $("#agent-quota").textContent = `استخدم ${job.requests_used || 0} طلب في الرد ده` +
+    (job.quota_remaining != null ? ` — المتبقي اليوم: ${job.quota_remaining}` : "");
+  const conf = $("#agent-confirm");
+  if (job.status === "needs_confirmation" && job.pending_action) {
+    conf.style.display = "flex";
+    conf.innerHTML = `<button class="confirm-btn yes" id="agent-yes">أوافق — نفذ</button><button class="confirm-btn no" id="agent-no">أرفض</button>`;
+    $("#agent-yes").onclick = () => confirmAgent(job.id, job.pending_action.id, true);
+    $("#agent-no").onclick = () => confirmAgent(job.id, job.pending_action.id, false);
+  } else { conf.style.display = "none"; conf.innerHTML = ""; }
+}
+async function pollAgentJob(jobId) {
+  if (agentPollTimer) clearTimeout(agentPollTimer);
+  let job = null;
+  try { const d = await api("/api/agent/job?id=" + encodeURIComponent(jobId)); job = d.job; }
+  catch (e) { /* transient: retry */ }
+  if (!job) { agentPollTimer = setTimeout(() => pollAgentJob(jobId), 2000); return; }
+  renderAgentSteps(job);
+  if (job.status === "running" || job.status === "needs_confirmation") {
+    agentPollTimer = setTimeout(() => pollAgentJob(jobId), 1500);
+    return;
+  }
+  agentJobId = null;
+  setTimeout(() => { agentStepsHide(); loadMessages(); loadUsage(); }, 1500);
+}
+async function confirmAgent(jobId, actionId, approve) {
+  try {
+    await api("/api/agent/confirm", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ job_id: jobId, action_id: actionId, approve }) });
+  } catch (e) { toast("تعذّر إرسال التأكيد"); return; }
+  pollAgentJob(jobId);
+}
+async function startAgentJob(text, fileId) {
+  try {
+    const d = await api("/api/agent", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ text, file_id: fileId || undefined }) });
+    agentJobId = d.job_id;
+    agentStepsHide();
+    renderAgentSteps({ steps: [{ label: "بيبدأ المهمة…", status: "running", detail: "" }], requests_used: 0, quota_remaining: null, status: "running" });
+    loadMessages();
+    pollAgentJob(agentJobId);
+  } catch (e) {
+    toast("تعذّر بدء مهمة الوكيل");
+  }
 }
 
 /* ---------- usage / models ---------- */
@@ -1571,11 +1692,27 @@ $("#input").addEventListener("keydown", (e) => {
 });
 $("#input").addEventListener("input", autoGrow);
 $("#btn-attach").addEventListener("click", () => $("#file-input").click());
+$("#agent-mode").addEventListener("change", (e) => {
+  agentMode = e.target.checked;
+  $("#agent-hint").textContent = agentMode
+    ? "وضع الوكيل — بينفذ مهام بالأدوات وبيوريك خطواته"
+    : "شات عادي — فعّل وضع الوكيل عشان ينفذ مهام بالأدوات";
+  $("#input").placeholder = agentMode ? "اطلب مهمة من الوكيل…" : "اكتب رسالة…";
+});
 $("#file-input").addEventListener("change", async (e) => {
   const file = e.target.files[0];
   e.target.value = "";
   if (!file) return;
-  try { await uploadFile(file, ""); toast("تم إرسال " + file.name); loadMessages(); }
+  try {
+    const d = await uploadFile(file, "");
+    toast("تم إرسال " + file.name);
+    if (agentMode && d && d.file && d.file.id) {
+      const t = $("#input").value.trim() || "حلّل الملف المرفق ده";
+      $("#input").value = ""; autoGrow();
+      startAgentJob(t, d.file.id);
+    }
+    loadMessages();
+  }
   catch (err) { toast("تعذّر رفع الملف: " + err.message); }
 });
 $("#btn-model").addEventListener("click", () => { loadUsage().then(openModels); });

@@ -3,6 +3,8 @@ package com.museclaw.app
 import android.Manifest
 import android.app.DownloadManager
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -526,6 +528,24 @@ class MainActivity : AppCompatActivity() {
                 @JavascriptInterface
                 fun setAtTop(atTop: Boolean) { webAtTop = atTop }
             }, "MuseClawScroll")
+        } catch (_: Throwable) { }
+        // v1.1.0: native clipboard for the agent-mode copy buttons
+        // (ui.html copyText() calls window.MuseClawClipboard.copy(text)
+        // FIRST, before the navigator.clipboard / execCommand fallbacks).
+        // The WebView's synthetic copy is proven unreliable (the
+        // 2026-11-30 OpenRouter key copy failed exactly that way), so
+        // the real copy is the ClipboardManager write. One method only,
+        // no logging of the text.
+        try {
+            wv.addJavascriptInterface(object : Any() {
+                @JavascriptInterface
+                fun copy(text: String) {
+                    try {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+                        cm.setPrimaryClip(ClipData.newPlainText("Muse-Claw", text))
+                    } catch (_: Throwable) { }
+                }
+            }, "MuseClawClipboard")
         } catch (_: Throwable) { }
         try {
             CookieManager.getInstance().setAcceptCookie(true)

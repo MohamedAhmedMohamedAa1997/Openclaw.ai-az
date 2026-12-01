@@ -91,6 +91,7 @@ import base64
 import hashlib
 import hmac
 import html
+import io
 import json
 import mimetypes
 import os
@@ -1014,6 +1015,1904 @@ def do_chat(user_text: str):
     }
 
 
+# ============================================================ AGENT ======
+# Muse-Claw app agent: a real agent loop in the bridge (NOT the gateway —
+# the gateway chat loop can exceed 300 s; the bridge calls the proxy
+# directly, ~1 s per step). Tools are real bridge capabilities; the loop
+# is think -> tool call -> observe -> reply, with a step/call budget,
+# sub-agent fan-out with review, durable memory + lessons, and a
+# confirmation gate for every state-changing action.
+AGENT_MODELS = [
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+    "nvidia/nemotron-3.5-lightning:free",
+    "nvidia/nemotron-3.5-super-vl:free",
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
+]  # verified live 2026-12-01: all four return real tool_calls; nano-omni first — cleanest Arabic replies
+AGENT_MAX_TOKENS = 1000
+AGENT_MAX_STEPS = 6        # max tool calls by the main agent per request
+AGENT_MAX_CALLS = 12       # max total model calls per request (main+subs+review)
+SUBAGENT_MAX_STEPS = 4
+MAX_SUBAGENTS = 3
+MAX_REVISIONS = 2
+PENDING_TTL_SECS = 600     # a proposed action expires after 10 min
+# --- user scoping + domain profile (scope #9: general agent) --------
+# The core engine is USER-AGNOSTIC: memory, prompts, lessons and files
+# live under DATA/agent/<user_id>/, one directory per user, never shared.
+# Mohamed's video project is ONE domain profile loaded on top of the
+# core — never baked into it. A user with no domain configured gets the
+# full core (tools, sub-agents, review, memory, prompts, boxes, media)
+# with empty domain tools that say so plainly.
+AGENT_USER_ID = os.environ.get("MUSECLAW_AGENT_USER", "mohamed")
+AGENT_USER_DIR = DATA / "agent" / AGENT_USER_ID
+AGENT_DOMAIN_FILE = AGENT_USER_DIR / "domain.json"
+
+
+def _migrate_agent_file(old_name, new_path):
+    old = DATA / old_name
+    try:
+        if old.exists() and not new_path.exists():
+            new_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(old), str(new_path))
+    except Exception:
+        pass
+
+
+AGENT_USER_DIR.mkdir(parents=True, exist_ok=True)
+AGENT_MEMORY_FILE = AGENT_USER_DIR / "agent_memory.json"
+AGENT_LESSONS_FILE = AGENT_USER_DIR / "agent_lessons.md"
+AGENT_PENDING_FILE = AGENT_USER_DIR / "agent_pending.json"
+AGENT_PROMPTS_FILE = AGENT_USER_DIR / "agent_prompts.json"
+for _old, _new in (("agent_memory.json", AGENT_MEMORY_FILE),
+                   ("agent_lessons.md", AGENT_LESSONS_FILE),
+                   ("agent_pending.json", AGENT_PENDING_FILE),
+                   ("agent_prompts.json", AGENT_PROMPTS_FILE)):
+    _migrate_agent_file(_old, _new)
+
+WORKSPACE = HOME / "workspace"
+
+
+def _default_domain():
+    return {
+        "domain_name": "قناة الفيديوهات القصيرة",
+        "language": "ar-EG",
+        "dostour_file": str(WORKSPACE / "dostour_alqanah.txt"),
+        "ideas_bank_file": str(WORKSPACE / "tasak_future_ideas_bank.md"),
+        "videos_dir": str(WORKSPACE / "tasak_videos"),
+        "voice_styles_dir": str(WORKSPACE / "tasak_videos"),
+        "voices": {"achird": "عملي دافي — نصائح عملية يومية",
+                   "charon": "عميق تأملي — معاني دينية وتأملية"},
+        "delivery_shape": "للفيديوهات: رقم + عنوان + وصف لكل عنصر؛ للتقارير: ملخص قصير فيه اللي اتعمل واللي لسه مفتوح.",
+        "system_extra": (
+            "مجال العمل الحالي: قناة فيديوهات قصيرة (دستور القناة + بنك أفكار + سكربتات). "
+            "قواعد الفيديو: قبل أي فكرة جديدة افحص التكرار (check_repetition)؛ الصوت يُختار حسب إحساس النص — "
+            "Achird عملي دافي، Charon عميق تأملي؛ السكربت كامل حرفيًا بدون اختصار. "
+            "الشكل المفضل للتسليم: للفيديوهات رقم + عنوان + وصف لكل عنصر؛ للتقارير ملخص قصير فيه اللي اتعمل واللي لسه مفتوح."
+        ),
+    }
+
+
+def _load_domain():
+    try:
+        data = json.loads(AGENT_DOMAIN_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    if AGENT_USER_ID == "mohamed":
+        domain = _default_domain()
+        try:
+            AGENT_DOMAIN_FILE.write_text(json.dumps(domain, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+        return domain
+    return {}
+
+
+_DOMAIN = _load_domain()
+
+
+def _domain_path(key):
+    value = _DOMAIN.get(key)
+    return Path(value) if value else None
+
+
+DOSTOUR_FILE = _domain_path("dostour_file")
+IDEAS_BANK_FILE = _domain_path("ideas_bank_file")
+TASAK_VIDEOS = _domain_path("videos_dir")
+VOICE_STYLE_DIR = _domain_path("voice_styles_dir")
+
+AGENT_CORE_PROMPT = (
+    "أنت وكيل ذكاء اصطناعي شخصي، زميل شغل حقيقي مش شات بوت. "
+    "بترد بالعربية المصرية الطبيعية، مختصر ودافي زي زميل. "
+    "عندك أدوات بتنفذ بيها شغل فعلي: فحص السيرفر، التيرمينال، إدارة الموديلات، "
+    "قراءة الملفات، فحص التكرار، توليد صور وصوت، "
+    "وتفويض مهام لوكلاء فرعيين. استخدم الأدوات كل ما تقدر بدل ما تجاوب من دماغك — "
+    "تحقق من الواقع قبل ما تقول أي رقم أو حالة. "
+    "قبل أي مهمة: اقرأ الدروس المناسبة (get_lessons) وتأكد من الشروط الأولية. "
+    "أي طلب فيه جزآن مستقلان أو أكثر (مثال: 3 أفكار، 3 سكربتات، فحص + تقرير) لازم يتوزع على وكلاء فرعيين بأداة delegate_tasks — ممنوع تنفذه بنفسك؛ وبعدين راجع شغلهم وجمّعه في رد واحد. "
+    "قواعد أمان ثابتة: لا تدفع ولا تشتري ولا تنشر ولا تبعت باسم المستخدم أبدًا؛ لا تلمس حسابات جوجل/جيميل بتاعته؛ "
+    "أي إجراء بيغيّر حالة (إعادة تشغيل، إيقاف، أمر تيرمينال، تبديل موديل) لازم تقترحه الأول وتستنى تأكيده — "
+    "الأدوات اللي اسمها request_* بتعمل كده لوحدها؛ لا تنفذها بنفسك أبدًا. "
+    "لو حاجة فشلت: حلل السبب الجذري من اللوجات قبل ما تعيد المحاولة، صلّح من الجذر، وتأكد إن الإصلاح نجح، وسجّل درس (record_lesson). "
+    "لو أداة فشلت مرتين بنفس الطريقة، لا تعيدها مرة ثالثة — أخبر المستخدم بالسبب الحقيقي كما رجع من الأداة. "
+    "لو الحصة اليومية قليلة، قلل الشغل أو اسأله الأول. ردك النهائي مختصر وواضح. "
+    "اذكر الأرقام الفعلية اللي رجعت من الأدوات (زي مدة التشغيل) وما تكتفيش بكلام عام، "
+    "وما تخترعش أرقام أبدًا. اكتب بالعربية المصرية بس."
+)
+
+_SUBAGENT_SYSTEM = {
+    "researcher": "أنت وكيل بحث تحت Muse-Claw. مهمتك تجمع معلومات دقيقة من الأدوات المتاحة وترجع ملخص قصير موثق بالأرقام. لا تغيّر أي حالة.",
+    "script_writer": "أنت وكيل كتابة سكربتات تحت Muse-Claw. اكتب سكربت كامل بالعربية (فصحى للنصوص الدينية وشرح بسيط)، بداية قوية، 77-83 كلمة تقريبًا، بدون اختصار. قبل الكتابة افحص التكرار بالأداة. لا تخترع نص قرآن أو حديث أبدًا: لا تضع بين علامتي تنصيص إلا نصًا ورد في الدستور أو أعطاه لك المستخدم؛ وإلا استخدم صياغة عامة بدون تنصيص وبدون نسبة (مثال: تذكّر أن الفرج يأتي بعد الصبر). لا تغيّر أي حالة.",
+    "repetition_checker": "أنت وكيل فحص تكرار تحت Muse-Claw. افحص كل فكرة أو سكربت ضد بنك الأفكار والفيديوهات المنشورة بالأداة، ورجع حكم واضح: جديد / قريب / مكرر مع الدليل. لا تغيّر أي حالة.",
+    "image_agent": "أنت وكيل صور تحت Muse-Claw. ولّد الصور المطلوبة بالأداة وارجع وصف كل صورة واسم ملفها. لا تغيّر أي حالة.",
+    "video_agent": "أنت وكيل فيديو تحت Muse-Claw. جهز خطوات بناء الفيديو من السكربت والسرد، وتأكد من وجود كل الملفات المطلوبة قبل البناء. لا تغيّر أي حالة.",
+    "server_checker": "أنت وكيل فحص سيرفر تحت Muse-Claw. افحص كل مكونات السيرفر بالأدوات وارجع تقرير دقيق: شغال/واقع مع الأرقام. لا تغيّر أي حالة.",
+    "summarizer": "أنت وكيل تلخيص تحت Muse-Claw. لخّص النتائج المعطاة في نقاط قصيرة واضحة بالعربية. لا تغيّر أي حالة.",
+}
+_SUBAGENT_TOOLS = {
+    "researcher": ["get_server_health", "get_vm_status", "get_quota", "list_models", "get_key_account", "get_desktop_status", "read_dostour", "read_ideas_bank", "read_script", "get_lessons", "read_logs"],
+    "script_writer": ["read_dostour", "read_ideas_bank", "read_script", "check_repetition", "get_lessons"],
+    "repetition_checker": ["read_ideas_bank", "read_script", "check_repetition"],
+    "image_agent": ["generate_image", "describe_image"],
+    "video_agent": ["read_script", "read_dostour", "get_vm_status", "get_lessons",
+                    "prepare_video_build", "build_short_video", "generate_audio",
+                    "check_repetition"],
+    "server_checker": ["get_server_health", "get_vm_status", "get_quota", "get_desktop_status", "read_logs", "get_lessons"],
+    "summarizer": [],
+}
+_SUBAGENT_LABEL_AR = {
+    "researcher": "وكيل البحث", "script_writer": "وكيل السكربت",
+    "repetition_checker": "وكيل فحص التكرار", "image_agent": "وكيل الصور",
+    "video_agent": "وكيل الفيديو", "server_checker": "وكيل فحص السيرفر",
+    "summarizer": "وكيل التلخيص",
+}
+
+
+def _clip(text, n=4000):
+    text = str(text or "")
+    return text if len(text) <= n else text[:n] + "\n… (مختصر)"
+
+
+def _agent_quota_remaining():
+    try:
+        key = (openrouter_state().get("key") or {})
+        rem = key.get("freeDailyRemaining")
+        return int(rem) if rem is not None else None
+    except Exception:
+        return None
+
+
+# ------------------------------------------------------- memory+lessons ---
+def _load_agent_memory():
+    try:
+        data = json.loads(AGENT_MEMORY_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {"facts": [], "decisions": [], "tasks": []}
+
+
+def _save_agent_memory(data):
+    try:
+        with _lock:
+            tmp = AGENT_MEMORY_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, AGENT_MEMORY_FILE)
+        return True
+    except Exception:
+        return False
+
+
+def _memory_context():
+    mem = _load_agent_memory()
+    lines = []
+    for kind in ("facts", "decisions", "tasks"):
+        for item in (mem.get(kind) or [])[-10:]:
+            lines.append(f"- [{kind}] {item.get('text', '')}")
+    return "\n".join(lines) if lines else ""
+
+
+def _secret_like(text):
+    if not text:
+        return False
+    if "sk-or-" in text or "sk-" in text:
+        return True
+    for pat in SECRET_PATTERNS:
+        if pat.search(text):
+            return True
+    return False
+
+
+def _read_lessons(query=""):
+    try:
+        text = AGENT_LESSONS_FILE.read_text(encoding="utf-8")
+    except Exception:
+        return "لا توجد دروس مسجلة بعد."
+    if not query:
+        return _clip(text, 6000)
+    words = [w for w in re.split(r"\W+", query.lower()) if len(w) > 2]
+    chunks = re.split(r"\n## ", text)
+    scored = []
+    for ch in chunks:
+        low = ch.lower()
+        score = sum(1 for w in words if w in low)
+        if score:
+            scored.append((score, ch))
+    scored.sort(key=lambda t: -t[0])
+    if not scored:
+        return "لا توجد دروس مطابقة — راجع الدروس العامة."
+    return _clip("\n## ".join("## " + c for _, c in scored[:4]), 6000)
+
+
+def _record_lesson(entry):
+    if _secret_like(entry):
+        return False, "مرفوض — الدرس فيه قيمة سرية."
+    try:
+        stamp = now_utc().strftime("%Y-%m-%d %H:%M UTC")
+        block = f"\n## {stamp}\n{entry.strip()}\n"
+        with _lock:
+            with open(AGENT_LESSONS_FILE, "a", encoding="utf-8") as fh:
+                fh.write(block)
+        return True, "تم تسجيل الدرس."
+    except Exception as exc:  # noqa: BLE001
+        return False, f"تعذر التسجيل: {exc}"
+
+
+# ------------------------------------------------------------- repetition ---
+_AR_DIACRITICS = re.compile(r"[\u064b-\u0652\u0670\u0640]")
+
+
+def _norm_ar(text):
+    text = _AR_DIACRITICS.sub("", str(text or ""))
+    text = (text.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
+            .replace("ة", "ه").replace("ى", "ي"))
+    text = re.sub(r"[^\w\s]", " ", text)
+    return set(w for w in text.split() if len(w) > 1)
+
+
+_bank_cache = {"mtime": 0.0, "lines": []}
+_scripts_cache = {"mtime": 0.0, "items": []}
+
+
+def _load_bank_lines():
+    try:
+        mtime = IDEAS_BANK_FILE.stat().st_mtime
+    except Exception:
+        return []
+    if mtime != _bank_cache["mtime"]:
+        try:
+            lines = [l.strip() for l in IDEAS_BANK_FILE.read_text(encoding="utf-8").splitlines() if l.strip()]
+        except Exception:
+            lines = []
+        _bank_cache.update({"mtime": mtime, "lines": lines})
+    return _bank_cache["lines"]
+
+
+def _load_script_items():
+    try:
+        mtime = TASAK_VIDEOS.stat().st_mtime
+    except Exception:
+        return []
+    if mtime != _scripts_cache["mtime"]:
+        items = []
+        try:
+            for path in sorted(TASAK_VIDEOS.glob("video*_script.txt")):
+                try:
+                    text = path.read_text(encoding="utf-8")
+                except Exception:
+                    continue
+                items.append({"file": path.name, "text": text[:800]})
+        except Exception:
+            items = []
+        _scripts_cache.update({"mtime": mtime, "items": items})
+    return _scripts_cache["items"]
+
+
+def _norm_ar_list(text):
+    """Normalized word LIST (order kept) for phrase matching."""
+    text = _AR_DIACRITICS.sub("", str(text or ""))
+    text = (text.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
+            .replace("ة", "ه").replace("ى", "ي"))
+    text = re.sub(r"[^\w\s]", " ", text)
+    return [w for w in text.split() if len(w) > 1]
+
+
+def _max_phrase_run(idea_words, item_words):
+    """Longest run of consecutive idea words appearing consecutively in item."""
+    if not idea_words or not item_words:
+        return 0
+    best = 0
+    item_joined = " " + " ".join(item_words) + " "
+    for start in range(len(idea_words)):
+        for end in range(start + 3, len(idea_words) + 1):
+            phrase = " " + " ".join(idea_words[start:end]) + " "
+            if phrase in item_joined:
+                best = max(best, end - start)
+            else:
+                break
+    return best
+
+
+def check_repetition(idea):
+    """Jaccard word-overlap + phrase match vs ideas bank + delivered scripts
+    1-90 + dostour titles. Titles live in the dostour, not in script files,
+    so a topic identical to a delivered title must match by phrase."""
+    words = _norm_ar(idea)
+    idea_list = _norm_ar_list(idea)
+    if not words:
+        return {"verdict": "empty", "matches": []}
+    scored = []
+    for line in _load_bank_lines():
+        other = _norm_ar(line)
+        if not other:
+            continue
+        inter = len(words & other)
+        union = len(words | other)
+        score = inter / union if union else 0.0
+        if score >= 0.25:
+            scored.append({"source": "بنك الأفكار", "text": line[:160], "score": round(score, 2)})
+    corpus = list(_load_script_items())
+    if DOSTOUR_FILE is not None:
+        try:
+            for i, line in enumerate(DOSTOUR_FILE.read_text(encoding="utf-8").splitlines()):
+                if line.strip():
+                    corpus.append({"file": f"الدستور:سطر {i + 1}", "text": line[:20000]})
+        except Exception:
+            pass
+    for item in corpus:
+        other = _norm_ar(item["text"])
+        if not other:
+            continue
+        inter = len(words & other)
+        union = len(words | other)
+        score = inter / union if union else 0.0
+        run = _max_phrase_run(idea_list, _norm_ar_list(item["text"]))
+        if run >= 4:
+            score = max(score, 0.85)
+        elif run == 3:
+            score = max(score, 0.45)
+        if score >= 0.25:
+            scored.append({"source": item["file"], "text": item["text"][:160].replace("\n", " "), "score": round(score, 2)})
+    scored.sort(key=lambda m: -m["score"])
+    top = scored[:3]
+    if top and top[0]["score"] >= 0.5:
+        verdict = "مكرر"
+    elif top and top[0]["score"] >= 0.32:
+        verdict = "قريب"
+    else:
+        verdict = "جديد"
+    return {"verdict": verdict, "matches": top}
+
+
+def _grep_file(path, query, limit=40):
+    try:
+        text = path.read_text(encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001
+        return f"تعذر قراءة الملف: {exc}"
+    if not query:
+        return _clip(text, 3000)
+    q = query.strip().lower()
+    hits = [l for l in text.splitlines() if q in l.lower()]
+    if not hits:
+        return "لا توجد نتائج مطابقة."
+    return _clip("\n".join(hits[:limit]), 6000)
+
+
+# ------------------------------------------------------- proxy agent call ---
+def proxy_agent_chat(model, messages, tools=None, max_tokens=AGENT_MAX_TOKENS):
+    """One completion via the local proxy with optional function calling.
+    Returns (status, message_dict|None, usage_dict). Never raises."""
+    body = {"model": model, "messages": messages, "max_tokens": max_tokens,
+            "reasoning": {"enabled": False}}
+    if tools:
+        body["tools"] = tools
+        body["tool_choice"] = "auto"
+    payload = json.dumps(body).encode()
+    headers = {"Content-Type": "application/json"}
+    app_key = get_app_key()
+    if app_key:
+        headers["X-Bridge-Key"] = app_key
+    req = urllib.request.Request(PROXY + "/v1/chat/completions", data=payload,
+                                 headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=CHAT_MODEL_TIMEOUT) as resp:
+            data = json.loads(resp.read())
+        msg = (data.get("choices") or [{}])[0].get("message") or {}
+        record_bridge_usage(model, True)
+        return resp.status, msg, data.get("usage") or {}
+    except urllib.error.HTTPError as exc:
+        record_bridge_usage(model, False)
+        try:
+            detail = exc.read().decode("utf-8", "replace")[:300]
+        except Exception:
+            detail = ""
+        return exc.code, {"_error": detail}, {}
+    except Exception as exc:  # noqa: BLE001
+        record_bridge_usage(model, False)
+        return 0, {"_error": f"{type(exc).__name__}: {exc}"}, {}
+
+
+# ------------------------------------------------------------ tool impls ----
+def _fmt_secs(s):
+    if s is None:
+        return "غير معروفة"
+    s = int(s)
+    if s < 60:
+        return "%d ثانية" % s
+    if s < 3600:
+        return "%d دقيقة" % (s // 60)
+    h, m = divmod(s // 60, 60)
+    return "%d ساعة و%d دقيقة" % (h, m)
+
+
+def _tool_get_server_health(_args):
+    s = run_health_check(full=False)
+    up = {}
+    for pat, label in (("openclaw-gateway", "البوابة"), ("openrouter_proxy.py", "الوسيط"), ("bridge/bridge.py", "الجسر")):
+        p = _vm_process(pat, label)
+        sec = p.get("uptime_seconds")
+        up[label] = _fmt_secs(sec) if sec is not None else ("متوقفة" if p.get("status") == "stopped" else "غير معروفة")
+    return json.dumps({"ok": s.get("ok"), "gateway": s.get("gateway"),
+                       "proxy": s.get("proxy"), "bridge": s.get("bridge"),
+                       "tunnel": s.get("tunnel"), "uptime": up}, ensure_ascii=False)
+
+
+def _tool_get_vm_status(_args):
+    s = vm_state()
+    s.pop("recent_logs", None)
+    return _clip(json.dumps(s, ensure_ascii=False), 3500)
+
+
+def _tool_get_quota(_args):
+    state = openrouter_state()
+    key = state.get("key") or {}
+    return json.dumps({"used": key.get("freeDailyUsed"), "limit": key.get("freeDailyLimit"),
+                       "remaining": key.get("freeDailyRemaining"),
+                       "reset_at": next_quota_reset(),
+                       "label": key.get("label")}, ensure_ascii=False)
+
+
+def _tool_list_models(_args):
+    state = openrouter_state()
+    models = [m.get("id") for m in free_models(state)][:15]
+    return json.dumps({"current_primary": state.get("currentPrimary"),
+                       "free_models": models}, ensure_ascii=False)
+
+
+def _tool_get_key_account(_args):
+    try:
+        acc = get_key_account()
+        acc.pop("key", None)
+        return _clip(redact(json.dumps(acc, ensure_ascii=False)), 2000)
+    except Exception as exc:  # noqa: BLE001
+        return f"تعذر: {exc}"
+
+
+def _tool_get_desktop_status(_args):
+    return _clip(json.dumps(desktop_status(), ensure_ascii=False), 1500)
+
+
+def _tool_read_dostour(args):
+    if DOSTOUR_FILE is None:
+        return "لا يوجد دستور مضبوط لهذا المستخدم بعد."
+    return _grep_file(DOSTOUR_FILE, str(args.get("query") or ""))
+
+
+def _tool_read_ideas_bank(args):
+    if IDEAS_BANK_FILE is None:
+        return "لا يوجد بنك أفكار مضبوط لهذا المستخدم بعد."
+    return _grep_file(IDEAS_BANK_FILE, str(args.get("query") or ""))
+
+
+def _tool_read_script(args):
+    if TASAK_VIDEOS is None:
+        return "لا توجد سكربتات مضبوطة لهذا المستخدم بعد."
+    try:
+        n = int(args.get("video_number"))
+    except Exception:
+        return "رقم الفيديو غير صحيح."
+    path = TASAK_VIDEOS / f"video{n}_script.txt"
+    try:
+        return _clip(path.read_text(encoding="utf-8"), 3000)
+    except Exception:
+        return f"لا يوجد سكربت للفيديو {n}."
+
+
+def _tool_check_repetition(args):
+    idea = str(args.get("idea") or "")
+    if not idea:
+        return "الفكرة فارغة."
+    res = check_repetition(idea)
+    return json.dumps(res, ensure_ascii=False)
+
+
+def _tool_get_memory(_args):
+    return _clip(_memory_context() or "لا توجد حقائق محفوظة بعد.", 3000)
+
+
+def _tool_remember_fact(args):
+    fact = str(args.get("fact") or "").strip()
+    kind = str(args.get("kind") or "facts")
+    if kind not in ("facts", "decisions", "tasks"):
+        kind = "facts"
+    if not fact or len(fact) > 500:
+        return "الحقيقة فارغة أو طويلة جدًا."
+    if _secret_like(fact):
+        return "مرفوض — لا أحفظ مفاتيح أو كلمات سر أبدًا."
+    mem = _load_agent_memory()
+    items = mem.get(kind) or []
+    if any(i.get("text") == fact for i in items):
+        return "محفوظة بالفعل."
+    items.append({"text": fact, "at": now_utc().isoformat()})
+    mem[kind] = items[-50:]
+    return "تم الحفظ." if _save_agent_memory(mem) else "تعذر الحفظ."
+
+
+def _tool_get_lessons(args):
+    return _read_lessons(str(args.get("query") or ""))
+
+
+def _tool_record_lesson(args):
+    entry = str(args.get("lesson") or "").strip()
+    if not entry:
+        return "الدرس فارغ."
+    ok, msg = _record_lesson(entry)
+    return msg
+
+
+def _tool_read_logs(_args):
+    try:
+        tails = log_tails()
+        return _clip(redact(json.dumps(tails, ensure_ascii=False)), 4000)
+    except Exception as exc:  # noqa: BLE001
+        return f"تعذر: {exc}"
+
+
+def _tool_generate_image(args):
+    prompt = str(args.get("prompt") or "").strip()
+    if not prompt:
+        return "وصف الصورة فارغ."
+    ok, result = bot_image(prompt)
+    if not ok:
+        return f"فشل توليد الصورة: {result}"
+    file_meta = (result or {}).get("file") or {}
+    return (f"تم إنشاء الصورة ✅ — {file_meta.get('name', '')} "
+            f"({file_meta.get('size', 0)} بايت) — ظهرت في الشات كملف قابل للتنزيل.")
+
+
+# Destructive handlers: run ONLY after the user confirms (see job runner).
+def _exec_restart_component(args):
+    component = str(args.get("component") or "")
+    action = str(args.get("action") or "restart")
+    allowed = {"gateway": ("restart", "stop", "start"),
+               "proxy": ("restart", "stop", "start"),
+               "bridge": ("restart",), "tunnel": ("restart",)}
+    if component not in allowed or action not in allowed[component]:
+        return {"ok": False, "error": "أمر غير مسموح."}
+    word = f"{action}-{component}" if action != "restart" or component in ("gateway", "proxy") else f"restart-{component}"
+    if component in ("bridge", "tunnel"):
+        word = f"restart-{component}"
+    res = write_command(word)
+    return {"ok": bool(res.get("ok")), "result": str(res)[:300]}
+
+
+def _exec_run_terminal(args):
+    command = str(args.get("command") or "")
+    if not command or len(command) > 4000:
+        return {"ok": False, "error": "أمر فارغ أو طويل جدًا."}
+    res = run_terminal(command)
+    if not res.get("ok"):
+        return {"ok": False, "error": res.get("error", "فشل التنفيذ.")}
+    return {"ok": True, "output": _clip(res.get("output", ""), 3000),
+            "exit_code": res.get("exit_code")}
+
+
+def _exec_apply_model(args):
+    primary = str(args.get("primary") or "").strip()
+    if not primary.endswith(":free"):
+        return {"ok": False, "error": "الموديلات المدفوعة مرفوضة — مجاني فقط."}
+    fallbacks = [str(f) for f in (args.get("fallbacks") or []) if str(f).endswith(":free")]
+    rc, out, err = run([sys.executable, str(BIN / "page_openrouter.py"), "apply"],
+                       timeout=90,
+                       input_text=json.dumps({"primary": primary, "fallbacks": fallbacks}))
+    try:
+        result = json.loads(out)
+    except Exception:
+        result = {"ok": False, "error": err or "apply-failed"}
+    openrouter_state(force=True)
+    return {"ok": bool(result.get("ok")), "result": _clip(str(result), 500)}
+
+
+def _exec_restart_desktop(_args):
+    try:
+        subprocess.Popen(["bash", str(DESK_DIR / "desktop_supervisor.sh"), "stop"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(2)
+        subprocess.Popen(["nohup", "bash", str(DESK_DIR / "desktop_supervisor.sh"), "start"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        return {"ok": True, "result": "تم إرسال أمر إعادة تشغيل سطح المكتب."}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": str(exc)}
+
+
+# ------------------------------------------------- prompt library ------
+# Saved prompts with versions. A prompt may LINK to a real file (the
+# dostour): the file is the truth — edits land in the file immediately
+# (PROMPT-ALWAYS-READY) and delivery reads the file fresh.
+
+
+def _load_prompts():
+    try:
+        data = json.loads(AGENT_PROMPTS_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {}
+
+
+def _save_prompts(data):
+    try:
+        with _lock:
+            tmp = AGENT_PROMPTS_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, AGENT_PROMPTS_FILE)
+        return True
+    except Exception:
+        return False
+
+
+def _prompt_current(entry):
+    versions = entry.get("versions") or []
+    if not versions:
+        return ""
+    linked = entry.get("linked_file")
+    if linked:
+        try:
+            return Path(linked).read_text(encoding="utf-8")
+        except Exception:
+            pass
+    return versions[-1].get("text", "")
+
+
+def _prompt_sync_linked(name, entry):
+    """If a linked file changed outside the library, record it as a new
+    version so the library never drifts from the file."""
+    linked = entry.get("linked_file")
+    if not linked:
+        return entry
+    try:
+        current = Path(linked).read_text(encoding="utf-8")
+    except Exception:
+        return entry
+    versions = entry.get("versions") or []
+    if versions and versions[-1].get("text") == current:
+        return entry
+    versions.append({"v": (versions[-1].get("v", 0) + 1 if versions else 1),
+                     "text": current, "at": now_utc().isoformat(),
+                     "note": "مزامنة من الملف"})
+    entry["versions"] = versions
+    return entry
+
+
+def _tool_save_prompt(args):
+    name = str(args.get("name") or "").strip()
+    text = str(args.get("text") or "")
+    note = str(args.get("note") or "حفظ")
+    if not name or not text:
+        return "الاسم أو النص فارغ."
+    if _secret_like(text):
+        return "مرفوض — البرومبت فيه قيمة سرية."
+    prompts = _load_prompts()
+    entry = prompts.get(name) or {"versions": []}
+    entry = _prompt_sync_linked(name, entry)
+    versions = entry.get("versions") or []
+    if versions and versions[-1].get("text") == text:
+        return f"البرومبت «{name}» محفوظ بالفعل بنفس النص (v{versions[-1].get('v')})."
+    versions.append({"v": (versions[-1].get("v", 0) + 1 if versions else 1),
+                     "text": text, "at": now_utc().isoformat(), "note": note})
+    entry["versions"] = versions[-20:]
+    prompts[name] = entry
+    return (f"تم حفظ البرومبت «{name}» (v{versions[-1]['v']})."
+            if _save_prompts(prompts) else "تعذر الحفظ.")
+
+
+def _tool_list_prompts(_args):
+    prompts = _load_prompts()
+    if not prompts:
+        return "لا توجد برومبتات محفوظة بعد."
+    lines = []
+    for name, entry in prompts.items():
+        versions = entry.get("versions") or []
+        lines.append(f"- {name}: {len(versions)} نسخة، الأخيرة v{versions[-1].get('v') if versions else 0}")
+    return "\n".join(lines)
+
+
+def _tool_read_prompt(args):
+    name = str(args.get("name") or "").strip()
+    query = str(args.get("query") or "")
+    prompts = _load_prompts()
+    entry = prompts.get(name)
+    if not entry:
+        return f"لا يوجد برومبت باسم «{name}»."
+    entry = _prompt_sync_linked(name, entry)
+    prompts[name] = entry
+    _save_prompts(prompts)
+    text = _prompt_current(entry)
+    if not query:
+        return _clip(text, 6000)
+    q = query.strip().lower()
+    hits = [l for l in text.splitlines() if q in l.lower()]
+    return _clip("\n".join(hits[:40]), 6000) if hits else "لا توجد نتائج مطابقة."
+
+
+def _tool_edit_prompt(args):
+    name = str(args.get("name") or "").strip()
+    old = str(args.get("old_text") or "")
+    new = str(args.get("new_text") or "")
+    note = str(args.get("note") or "تعديل")
+    if not name or not old:
+        return "الاسم أو النص القديم فارغ."
+    if _secret_like(new):
+        return "مرفوض — النص الجديد فيه قيمة سرية."
+    prompts = _load_prompts()
+    entry = prompts.get(name)
+    if not entry:
+        return f"لا يوجد برومبت باسم «{name}»."
+    entry = _prompt_sync_linked(name, entry)
+    text = _prompt_current(entry)
+    if text.count(old) != 1:
+        return f"النص القديم غير موجود أو مكرر ({text.count(old)} مرة) — حدد نص أدق."
+    updated = text.replace(old, new)
+    versions = entry.get("versions") or []
+    versions.append({"v": (versions[-1].get("v", 0) + 1 if versions else 1),
+                     "text": updated, "at": now_utc().isoformat(), "note": note})
+    entry["versions"] = versions[-20:]
+    prompts[name] = entry
+    linked = entry.get("linked_file")
+    if linked:
+        try:
+            Path(linked).write_text(updated, encoding="utf-8")
+        except Exception as exc:  # noqa: BLE001
+            return f"تعذر الكتابة في الملف المرتبط: {exc}"
+    if not _save_prompts(prompts):
+        return "تعذر حفظ النسخة."
+    return f"تم التعديل في «{name}» (v{versions[-1]['v']}): {note}"
+
+
+def _tool_revert_prompt(args):
+    name = str(args.get("name") or "").strip()
+    prompts = _load_prompts()
+    entry = prompts.get(name)
+    if not entry:
+        return f"لا يوجد برومبت باسم «{name}»."
+    versions = entry.get("versions") or []
+    if len(versions) < 2:
+        return "لا توجد نسخة سابقة للرجوع إليها."
+    prev = versions[-2]
+    versions.append({"v": versions[-1].get("v", 0) + 1,
+                     "text": prev.get("text", ""), "at": now_utc().isoformat(),
+                     "note": f"رجوع إلى v{prev.get('v')}"})
+    entry["versions"] = versions[-20:]
+    prompts[name] = entry
+    linked = entry.get("linked_file")
+    if linked:
+        try:
+            Path(linked).write_text(prev.get("text", ""), encoding="utf-8")
+        except Exception as exc:  # noqa: BLE001
+            return f"تعذر الكتابة في الملف المرتبط: {exc}"
+    if not _save_prompts(prompts):
+        return "تعذر حفظ النسخة."
+    return f"تم الرجوع في «{name}» إلى v{prev.get('v')} (كـ v{versions[-1]['v']})."
+
+
+def _tool_deliver_prompt(args):
+    name = str(args.get("name") or "").strip()
+    prompts = _load_prompts()
+    entry = prompts.get(name)
+    if not entry:
+        return f"لا يوجد برومبت باسم «{name}»."
+    entry = _prompt_sync_linked(name, entry)
+    prompts[name] = entry
+    _save_prompts(prompts)
+    text = _prompt_current(entry)
+    versions = entry.get("versions") or []
+    v = versions[-1].get("v", 0) if versions else 0
+    file_id = secrets.token_hex(8)
+    fname = safe_name(name) + f"_v{v}.txt"
+    dest = UPLOADS / f"{file_id}_{fname}"
+    try:
+        dest.write_bytes(text.encode("utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        return f"تعذر إنشاء ملف التسليم: {exc}"
+    meta = {"id": file_id, "name": fname, "mime": "text/plain; charset=utf-8",
+            "size": dest.stat().st_size}
+    add_message("assistant", "file", text=f"البرومبت «{name}» — النسخة الكاملة v{v}",
+                file_meta={**meta, "url": f"/api/file/{file_id}"})
+    return (f"البرومبت «{name}» جاهز للتحميل — النسخة الكاملة v{v} "
+            f"({len(text)} حرف) ظهرت في الشات كملف.")
+
+
+def _tool_run_prompt(args):
+    name = str(args.get("name") or "").strip()
+    task = str(args.get("task") or "").strip()
+    prompts = _load_prompts()
+    entry = prompts.get(name)
+    if not entry:
+        return f"لا يوجد برومبت باسم «{name}». الأسماء المتاحة: {', '.join(prompts) or 'لا شيء'}."
+    entry = _prompt_sync_linked(name, entry)
+    prompts[name] = entry
+    _save_prompts(prompts)
+    text = _prompt_current(entry)
+    head = _clip(text, 6000)
+    tail = "" if len(text) <= 6000 else "\n(البرومبت طويل — باقي أقسامه تُقرأ بأداة read_prompt حسب الحاجة.)"
+    return (f"برومبت «{name}» (المهمة: {task or '—'}):\n{head}{tail}\n"
+            "نفذ البرومبت ده خطوة بخطوة بأدواتك، والتزم بكل قواعده. "
+            "لو أي جزء فيه يتعارض مع قاعدة ثابتة (مدفوع/نشر/جوجل)، قولها صراحة واتبع القاعدة الثابتة.")
+
+
+# ------------------------------------------------------------ box messages --
+def add_box_message(box_type, title, content, language=""):
+    """A styled box message (text or code) with a copy button in the UI.
+    Content is stored verbatim — never trimmed."""
+    msg = {
+        "id": hashlib.sha256(f"{time.time()}-{secrets.token_hex(8)}".encode()).hexdigest()[:16],
+        "ts": now_utc().isoformat().replace("+00:00", "Z"),
+        "role": "assistant",
+        "kind": "box",
+        "text": title or "",
+        "box": {"type": box_type, "title": title or "",
+                "content": content, "language": language or ""},
+    }
+    messages = load_messages()
+    messages.append(msg)
+    save_messages(messages[-500:])
+    return msg
+
+
+def _tool_send_box(args):
+    box_type = str(args.get("box_type") or "text")
+    if box_type not in ("text", "code"):
+        box_type = "text"
+    title = str(args.get("title") or "")
+    content = str(args.get("content") or "")
+    language = str(args.get("language") or "")
+    if not content:
+        return "محتوى الصندوق فارغ."
+    add_box_message(box_type, title, content, language)
+    return f"تم إرسال الصندوق ({box_type}) — «{title}» — {len(content)} حرف، بزر نسخ."
+
+
+def _tool_send_narration_box(args):
+    voice = str(args.get("voice") or "").strip().lower()
+    script = str(args.get("script_text") or "")
+    if voice not in ("achird", "charon"):
+        return "الصوت لازم يكون Achird أو Charon."
+    if not script:
+        return "السكربت فارغ."
+    instruction = ""
+    if VOICE_STYLE_DIR is not None:
+        style_file = VOICE_STYLE_DIR / f"{voice}_style.txt"
+        try:
+            instruction = style_file.read_text(encoding="utf-8").strip()
+        except Exception:
+            instruction = ""
+    title = f"سرد {voice} — انسخ والصق"
+    content = (f"تعليمات القراءة ({voice}):\n{instruction}\n\nالنص:\n{script}")
+    add_box_message("text", title, content)
+    return f"تم إرسال صندوق السرد ({voice}) — السكربت كامل حرفيًا ({len(script)} حرف)."
+
+
+# ------------------------------------------------------- job engine ------
+_AGENT_JOBS = {}
+_AGENT_JOBS_LOCK = threading.Lock()
+
+
+def _job_view(job):
+    return {
+        "id": job["id"], "status": job["status"],
+        "steps": list(job.get("steps") or []),
+        "reply": job.get("reply") or "",
+        "model": job.get("model"),
+        "requests_used": job.get("requests_used", 0),
+        "quota_remaining": job.get("quota_remaining"),
+        "pending_action": job.get("pending_action"),
+        "warnings": list(job.get("warnings") or []),
+        "error": job.get("error") or "",
+    }
+
+
+def _job_step(job, kind, label, status="done", detail=""):
+    with _AGENT_JOBS_LOCK:
+        steps = job.setdefault("steps", [])
+        steps.append({"kind": kind, "label": label, "status": status,
+                      "detail": _clip(str(detail or ""), 300),
+                      "at": now_utc().strftime("%H:%M:%S")})
+        job["steps"] = steps[-40:]
+
+
+def _agent_model_call(job, messages, tools=None):
+    """One model call with budget + quota guards. Tries AGENT_MODELS in
+    order (max 2 per call). Returns (model, message_dict) or (None, err)."""
+    with _AGENT_JOBS_LOCK:
+        used = job.get("requests_used", 0)
+    if used >= AGENT_MAX_CALLS:
+        return None, {"_error": "budget-exhausted"}
+    remaining = _agent_quota_remaining()
+    with _AGENT_JOBS_LOCK:
+        job["quota_remaining"] = remaining
+    if remaining is not None and remaining <= 0:
+        return None, {"_error": "quota-exhausted"}
+    last_err = ""
+    for model in AGENT_MODELS[:2]:
+        with _AGENT_JOBS_LOCK:
+            if job.get("requests_used", 0) >= AGENT_MAX_CALLS:
+                return None, {"_error": "budget-exhausted"}
+        status, msg, _usage = proxy_agent_chat(model, messages, tools)
+        with _AGENT_JOBS_LOCK:
+            job["requests_used"] = job.get("requests_used", 0) + 1
+        if status == 200 and msg and not msg.get("_error"):
+            with _AGENT_JOBS_LOCK:
+                job["model"] = model
+            return model, msg
+        last_err = f"{model}: HTTP {status} {str(msg.get('_error', ''))[:120]}"
+        if status == 429:
+            with _AGENT_JOBS_LOCK:
+                job.setdefault("warnings", []).append("الحصة بتخلص بسرعة — بدلت الموديل.")
+            continue
+        if status in (0, 500, 502, 503):
+            continue
+        break
+    return None, {"_error": last_err or "all-models-failed"}
+
+
+def _run_subagent(job, role, task, corrections=""):
+    """Bounded read-only sub-loop. Returns a result dict (never raises)."""
+    label = _SUBAGENT_LABEL_AR.get(role, role)
+    tools = _SUBAGENT_TOOLS.get(role, [])
+    tool_defs = [d for d in AGENT_TOOL_DEFS if d["function"]["name"] in tools]
+    system = _SUBAGENT_SYSTEM.get(role, _SUBAGENT_SYSTEM["researcher"])
+    if corrections:
+        task = f"{task}\n\nملاحظات مراجعة يجب تطبيقها حرفيًا:\n{corrections}"
+    messages = [{"role": "system", "content": system},
+                {"role": "user", "content": task}]
+    files_before = {m.get("file", {}).get("id") for m in load_messages()
+                    if m.get("kind") == "file"}
+    steps_used = 0
+    output = ""
+    ok = True
+    for _ in range(SUBAGENT_MAX_STEPS):
+        model, msg = _agent_model_call(job, messages, tool_defs if tool_defs else None)
+        if model is None:
+            ok = False
+            output = f"تعذر إكمال المهمة: {msg.get('_error', '')}"
+            break
+        calls = msg.get("tool_calls") or []
+        content = (msg.get("content") or "").strip()
+        if calls:
+            messages.append({"role": "assistant", "content": content or None,
+                             "tool_calls": calls})
+            for call in calls:
+                fn = (call.get("function") or {}).get("name", "")
+                try:
+                    args = json.loads((call.get("function") or {}).get("arguments") or "{}")
+                except Exception:
+                    args = {}
+                handler = _READONLY_HANDLERS.get(fn)
+                if handler is None:
+                    result = "الأداة غير متاحة للوكيل الفرعي."
+                else:
+                    try:
+                        result = _clip(str(handler(args)), 4000)
+                    except Exception as exc:  # noqa: BLE001
+                        result = f"خطأ في الأداة: {exc}"
+                messages.append({"role": "tool", "tool_call_id": call.get("id", ""),
+                                 "content": redact(result)})
+                steps_used += 1
+            continue
+        output = content
+        break
+    else:
+        ok = False
+        output = output or "وصل الوكيل الفرعي للحد الأقصى من الخطوات دون إنهاء."
+    files_after = [m.get("file", {}) for m in load_messages()
+                   if m.get("kind") == "file"
+                   and m.get("file", {}).get("id") not in files_before]
+    return {"role": role, "label": label, "task": task, "output": output,
+            "files": files_after, "steps_used": steps_used, "ok": ok}
+
+
+def _rule_review(role, result):
+    """Free rule checks on a sub-agent output. Returns (verdict, notes)."""
+    notes = []
+    out = (result.get("output") or "").strip()
+    if not out:
+        return "revise", ["الناتج فارغ."]
+    if role == "script_writer":
+        words = len(out.split())
+        if words < 50:
+            notes.append(f"السكربت قصير جدًا ({words} كلمة) — المطلوب 77-83 كلمة تقريبًا.")
+        elif words > 110:
+            notes.append(f"السكربت طويل ({words} كلمة) — المطلوب 77-83 كلمة تقريبًا.")
+        rep = check_repetition(out)
+        if rep.get("verdict") == "مكرر":
+            notes.append("السكربت مكرر من بنك الأفكار أو فيديو منشور: " +
+                         str((rep.get("matches") or [{}])[0].get("text", ""))[:120])
+        elif rep.get("verdict") == "قريب":
+            notes.append("السكربت قريب من فكرة موجودة — راجع الصياغة.")
+    if role == "image_agent" and not result.get("files"):
+        notes.append("لم يتم إنشاء أي ملف صورة.")
+    if notes:
+        return "revise", notes
+    return "accept", []
+
+
+def _model_review(job, outputs, original):
+    """One main-model call judging all sub-outputs. Returns verdicts dict."""
+    summary = []
+    for o in outputs:
+        summary.append(f"[{o['label']}] المهمة: {o['task'][:200]}\nالناتج:\n{(o['output'] or '')[:2000]}")
+    prompt = ("راجع نتائج الوكلاء الفرعيين التالية مقابل الطلب الأصلي، وحكم على كل واحد: "
+              "accept أو revise مع ملاحظات محددة قصيرة.\nالطلب الأصلي: " + original +
+              "\nأي آية قرآنية أو حديث بين علامتي تنصيص يجب أن يكون نصًا موثقًا — "
+              "إن شككت في صحته اطلب revise مع ملاحظة: احذف النص المقتبس أو استبدله بصياغة عامة بدون تنصيص." +
+              "\n\n" + "\n---\n".join(summary) +
+              "\n\nرد بـ JSON فقط بهذا الشكل: {\"verdicts\": [{\"role\": \"...\", \"verdict\": \"accept\", \"corrections\": \"\"}]}")
+    messages = [{"role": "system", "content": "أنت مراجع جودة صارم. رد بـ JSON فقط."},
+                {"role": "user", "content": prompt}]
+    model, msg = _agent_model_call(job, messages)
+    if model is None:
+        return None
+    content = (msg.get("content") or "")
+    try:
+        start = content.index("{")
+        end = content.rindex("}") + 1
+        data = json.loads(content[start:end])
+        verdicts = {}
+        for v in data.get("verdicts") or []:
+            verdicts[v.get("role")] = {"verdict": v.get("verdict", "accept"),
+                                       "corrections": v.get("corrections", "")}
+        return verdicts
+    except Exception:
+        return None
+
+
+def _delegate_tasks(job, subtasks):
+    """Fan-out (max 3, parallel) -> collect -> review -> revise (max 2).
+    Returns aggregated text for the main model. Never raises."""
+    if not isinstance(subtasks, list) or not subtasks:
+        return "لا توجد مهام فرعية."
+    subtasks = subtasks[:MAX_SUBAGENTS]
+    remaining = _agent_quota_remaining()
+    # Minimum: this delegate call (1) + ~2 calls per sub-agent. The final
+    # synthesis can fall back to the delegate summary itself, so it is not
+    # counted here — if it runs out, the reviewed results are still delivered.
+    est = 1 + 2 * len(subtasks)
+    if remaining is not None and remaining < est:
+        _job_step(job, "delegate", "توزيع المهام", "refused",
+                  f"الحصة المتبقية ({remaining}) لا تكفي لتوزيع {len(subtasks)} مهام (تحتاج ~{est} طلبات).")
+        return (f"رفضت توزيع المهام لأن الحصة المتبقية {remaining} طلبًا لا تكفي "
+                f"(التوزيع يحتاج ~{est}). نفذ المهمة كوكيل واحد أو انتظر تجديد الحصة ٢:٠٠ الفجر.")
+    _job_step(job, "delegate", f"توزيع {len(subtasks)} مهام على وكلاء فرعيين", "running")
+    results = [None] * len(subtasks)
+
+    def _run_one(i, sub):
+        role = str(sub.get("role") or "researcher")
+        if role not in _SUBAGENT_SYSTEM:
+            role = "researcher"
+        _job_step(job, "subagent", f"{_SUBAGENT_LABEL_AR[role]}: {str(sub.get('task') or '')[:80]}", "running")
+        res = _run_subagent(job, role, str(sub.get("task") or ""))
+        results[i] = res
+        _job_step(job, "subagent", f"{_SUBAGENT_LABEL_AR[role]}: انتهى", "done",
+                  _clip(res.get("output") or "", 200))
+
+    threads = []
+    for i, sub in enumerate(subtasks):
+        t = threading.Thread(target=_run_one, args=(i, sub), daemon=True)
+        t.start()
+        threads.append(t)
+    for t in threads:
+        t.join(timeout=240)
+    outputs = [r for r in results if r]
+    # ---- review pass ----
+    _job_step(job, "review", "بيراجع نتائج الوكلاء...", "running")
+    verdicts = {}
+    notes_map = {}
+    for o in outputs:
+        v, notes = _rule_review(o["role"], o)
+        verdicts[o["role"]] = v
+        notes_map[o["role"]] = notes
+    model_verdicts = _model_review(job, outputs, job.get("text") or "")
+    if model_verdicts:
+        for role, mv in model_verdicts.items():
+            if role in verdicts and mv.get("verdict") == "revise":
+                verdicts[role] = "revise"
+                if mv.get("corrections"):
+                    notes_map.setdefault(role, []).append(mv["corrections"])
+    # ---- revision rounds (max 2) ----
+    for round_no in (1, 2):
+        need = [o for o in outputs if verdicts.get(o["role"]) == "revise"]
+        if not need:
+            break
+        with _AGENT_JOBS_LOCK:
+            budget_left = AGENT_MAX_CALLS - job.get("requests_used", 0)
+        if budget_left < 2 * len(need):
+            _job_step(job, "review", "مراجعة جزئية — الميزانية لا تكفي لكل التصحيحات", "done",
+                      "سيتم تسليم ما تم التحقق منه فقط.")
+            break
+        for o in need:
+            _job_step(job, "revise", f"تصحيح {o['label']} (جولة {round_no})", "running",
+                      "; ".join(notes_map.get(o["role"]) or []))
+            fixed = _run_subagent(job, o["role"], o["task"],
+                                  corrections="; ".join(notes_map.get(o["role"]) or []))
+            o["output"] = fixed["output"]
+            o["files"] = fixed.get("files") or o.get("files")
+            o["ok"] = fixed["ok"]
+            v, notes = _rule_review(o["role"], o)
+            verdicts[o["role"]] = v
+            notes_map[o["role"]] = notes
+            _job_step(job, "revise", f"تصحيح {o['label']} (جولة {round_no})",
+                      "done" if v == "accept" else "error",
+                      "تم قبوله." if v == "accept" else "; ".join(notes))
+    accepted = [o for o in outputs if verdicts.get(o["role"]) == "accept"]
+    flagged = [o for o in outputs if verdicts.get(o["role"]) != "accept"]
+    _job_step(job, "review", "المراجعة انتهت", "done",
+              f"مقبول: {len(accepted)}، يحتاج مراجعة: {len(flagged)}")
+    parts = []
+    for o in accepted:
+        parts.append(f"[{o['label']}] (تمت مراجعته وقبوله):\n{o['output']}")
+    for o in flagged:
+        parts.append(f"[{o['label']}] (لم يتم التحقق منه بالكامل — لا تعتمد عليه كما هو):\n{o['output']}\nملاحظات: {'; '.join(notes_map.get(o['role']) or [])}")
+    parts.append("اجمع النتائج المقبولة في رد واحد نهائي بالشكل المطلوب، وحل أي تعارض بنفسك، "
+                 "وقل بوضوح ما لم يتم التحقق منه إن وجد.")
+    summary = "\n\n---\n\n".join(parts)
+    with _AGENT_JOBS_LOCK:
+        job["delegate_summary"] = summary
+    return summary
+
+
+def _execute_tool(job, name, args):
+    """Returns (result_text, paused_bool). Never raises."""
+    if name == "delegate_tasks":
+        try:
+            return _delegate_tasks(job, args.get("subtasks") or []), False
+        except Exception as exc:  # noqa: BLE001
+            return f"خطأ في التوزيع: {exc}", False
+    if name in _DESTRUCTIVE:
+        summary_fn, _exec = _DESTRUCTIVE[name]
+        try:
+            summary = summary_fn(args)
+        except Exception:
+            summary = name
+        action_id = secrets.token_hex(4)
+        pending = {"id": action_id, "tool": name, "args": args,
+                   "summary": summary, "created_at": time.time()}
+        with _AGENT_JOBS_LOCK:
+            job["pending_action"] = pending
+            job["status"] = "needs_confirmation"
+        _job_step(job, "confirm", f"بانتظار تأكيدك: {summary}", "waiting")
+        try:
+            audit = []
+            try:
+                audit = json.loads(AGENT_PENDING_FILE.read_text(encoding="utf-8"))
+            except Exception:
+                audit = []
+            audit.append({**pending, "at": now_utc().isoformat()})
+            AGENT_PENDING_FILE.write_text(json.dumps(audit[-20:], ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+        return (f"اقترحت: {summary}. بانتظار تأكيدك من الشات (أوافق / أرفض) قبل التنفيذ.",
+                True)
+    handler = _READONLY_HANDLERS.get(name)
+    if handler is None:
+        return f"الأداة «{name}» غير معروفة.", False
+    _CURRENT_JOB["job"] = job
+    try:
+        return _clip(redact(str(handler(args))), 4000), False
+    except Exception as exc:  # noqa: BLE001
+        return f"خطأ في الأداة {name}: {exc}", False
+    finally:
+        _CURRENT_JOB["job"] = None
+
+
+def _agent_preflight(job):
+    """Prevention: quota + health BEFORE the first model call (free)."""
+    remaining = _agent_quota_remaining()
+    with _AGENT_JOBS_LOCK:
+        job["quota_remaining"] = remaining
+    _job_step(job, "preflight", "بيتأكد من الكوتة الأول...", "done",
+              f"المتبقي اليوم: {remaining if remaining is not None else 'غير معروف'} طلبًا.")
+    if remaining is not None and remaining <= 2:
+        return False, (f"الحصة المجانية شبه منتهية — متبقي {remaining} فقط. "
+                       "استنى تجديدها ٢:٠٠ الفجر أو قلل الطلب.")
+    try:
+        s = run_health_check(full=False)
+        down = [k for k in ("gateway", "proxy", "bridge", "tunnel") if not s.get(k)]
+        label = "بيتأكد إن السيرفر شغال..." if not down else "بيتأكد إن السيرفر شغال... (فيه مشكلة)"
+        _job_step(job, "preflight", label, "done" if not down else "error",
+                  "كل المكونات شغالة." if not down else f"واقع: {', '.join(down)}")
+        if down:
+            with _AGENT_JOBS_LOCK:
+                job.setdefault("warnings", []).append(
+                    "السيرفر فيه مكون واقع: " + ", ".join(down) + " — المهام اللي تحتاجه هتتأجل.")
+            job["preflight_down"] = down
+    except Exception as exc:  # noqa: BLE001
+        _job_step(job, "preflight", "بيتأكد إن السيرفر شغال...", "error", str(exc))
+    return True, ""
+
+
+def _run_agent_job(job):
+    """Main agent loop. Runs in a job thread; may pause for confirmation
+    and resume via confirm_agent_job(). Never raises."""
+    try:
+        if job.get("phase") == "start":
+            ok, reason = _agent_preflight(job)
+            if not ok:
+                with _AGENT_JOBS_LOCK:
+                    job["status"] = "refused"
+                    job["error"] = reason
+                    job["reply"] = reason
+                add_message("assistant", "text", text=reason, model=job.get("model"))
+                return
+            job["phase"] = "loop"
+            history = load_messages()
+            context_lines = []
+            for msg in history[-8:]:
+                if msg.get("kind") == "text":
+                    who = "محمد:" if msg.get("role") == "user" else "Muse-Claw:"
+                    context_lines.append(f"{who} {msg.get('text', '')}")
+            system = AGENT_CORE_PROMPT
+            domain_extra = (_DOMAIN.get("system_extra") or "").strip()
+            if domain_extra:
+                system += "\n\n" + domain_extra
+            mem = _memory_context()
+            if mem:
+                system += "\n\nحقائق وقرارات محفوظة عن محمد:\n" + mem
+            if job.get("preflight_down"):
+                system += ("\n\nتنبيه وقائي: هذه المكونات واقعة الآن: " +
+                           ", ".join(job["preflight_down"]) +
+                           " — لا توجه أي شغل للبوابة، ولو المهمة تحتاجها قل ذلك صراحة.")
+            user_text = job["text"]
+            if job.get("file_id"):
+                meta = find_file(job["file_id"]) or {}
+                mime = str(meta.get("mime", ""))
+                kind = ("صورة" if mime.startswith("image/") else
+                        "فيديو" if mime.startswith("video/") else
+                        "صوت" if mime.startswith("audio/") else "ملف")
+                user_text += (f"\n[ملف مرفق: {meta.get('name', job['file_id'])} "
+                              f"({mime}, {meta.get('size', 0)} بايت) — نوعه: {kind}. "
+                              "افهم محتواه بأدوات الوسائط: describe_image للصورة، "
+                              "transcribe_media للصوت، analyze_video للفيديو — "
+                              "معرف الملف: " + job["file_id"] + "]")
+            messages = [{"role": "system", "content": system}]
+            if context_lines:
+                messages.append({"role": "system", "content": "محادثة سابقة (الأقدم أولًا):\n" + "\n".join(context_lines)})
+            messages.append({"role": "user", "content": user_text})
+            with _AGENT_JOBS_LOCK:
+                job["messages"] = messages
+        messages = job.get("messages") or []
+        consec_fail = 0
+        steps_done = 0
+        while steps_done < AGENT_MAX_STEPS:
+            with _AGENT_JOBS_LOCK:
+                if job.get("requests_used", 0) >= AGENT_MAX_CALLS:
+                    break
+            model, msg = _agent_model_call(job, messages, AGENT_TOOL_DEFS)
+            if model is None:
+                err = msg.get("_error", "")
+                summary = job.get("delegate_summary") or ""
+                if summary and ("quota" in err or "budget" in err):
+                    # The delegated work finished and was reviewed, but no
+                    # budget remains for a final polish call — deliver the
+                    # reviewed results as-is instead of failing the request.
+                    with _AGENT_JOBS_LOCK:
+                        job["status"] = "done"
+                        job["reply"] = summary
+                    add_message("assistant", "text", text=summary, model=job.get("model"))
+                    return
+                if "quota" in err:
+                    reply = "انتهت الحصة المجانية اليوم — ترجع ٢:٠٠ الفجر."
+                elif "budget" in err:
+                    reply = ("وصلت لحد الخطوات المسموح في الرد ده. "
+                             "اللي اتنفذ حتى الآن ظاهر فوق، وكمّل معايا لو تحب.")
+                else:
+                    reply = f"تعذّر الوصول للموديل الآن ({err}) — جرّب تاني بعد شوية."
+                with _AGENT_JOBS_LOCK:
+                    job["status"] = "error"
+                    job["error"] = reply
+                    job["reply"] = reply
+                add_message("assistant", "text", text=reply, model=job.get("model"))
+                return
+            consec_fail = 0
+            calls = msg.get("tool_calls") or []
+            content = (msg.get("content") or "").strip()
+            if not calls:
+                reply = content or "تمام."
+                with _AGENT_JOBS_LOCK:
+                    job["status"] = "done"
+                    job["reply"] = reply
+                add_message("assistant", "text", text=reply, model=job.get("model"))
+                return
+            messages.append({"role": "assistant", "content": content or None,
+                             "tool_calls": calls})
+            paused = False
+            for call in calls:
+                fn = (call.get("function") or {}).get("name", "")
+                try:
+                    args = json.loads((call.get("function") or {}).get("arguments") or "{}")
+                except Exception:
+                    args = {}
+                _job_step(job, "tool", f"بينفذ: {fn}", "running",
+                          _clip(json.dumps(args, ensure_ascii=False), 200))
+                result, was_paused = _execute_tool(job, fn, args)
+                _job_step(job, "tool", f"بينفذ: {fn}", "done" if not was_paused else "waiting",
+                          _clip(result, 200))
+                messages.append({"role": "tool", "tool_call_id": call.get("id", ""),
+                                 "content": result})
+                steps_done += 1
+                if was_paused:
+                    paused = True
+                    break
+            with _AGENT_JOBS_LOCK:
+                job["messages"] = messages
+            if paused:
+                return
+        # Step budget spent without a final answer — let the model write one
+        # final reply from the tool results (no more tools), so a job whose
+        # last call succeeded still gets a proper answer instead of a generic
+        # "steps ran out" message.
+        reply = ("خلصت الخطوات المتاحة في الرد ده. اللي اتنفذ ظاهر فوق في الخطوات — "
+                 "لو تحب أكمل، قولي كمّل.")
+        try:
+            _model, final_msg = _agent_model_call(job, messages, None)
+            if _model is not None and (final_msg.get("content") or "").strip():
+                reply = (final_msg.get("content") or "").strip()
+        except Exception:
+            pass
+        with _AGENT_JOBS_LOCK:
+            job["status"] = "done"
+            job["reply"] = reply
+        add_message("assistant", "text", text=reply, model=job.get("model"))
+    except Exception as exc:  # noqa: BLE001
+        with _AGENT_JOBS_LOCK:
+            job["status"] = "error"
+            job["error"] = f"{type(exc).__name__}: {exc}"
+            job["reply"] = "حصل خطأ غير متوقع أثناء تنفيذ المهمة — جرّب تاني."
+        try:
+            add_message("assistant", "text", text=job["reply"], model=job.get("model"))
+        except Exception:
+            pass
+
+
+def start_agent_job(text, file_id=None):
+    job_id = secrets.token_hex(8)
+    job = {"id": job_id, "text": text, "file_id": file_id,
+           "status": "running", "phase": "start", "steps": [],
+           "reply": "", "model": None, "requests_used": 0,
+           "quota_remaining": None, "pending_action": None,
+           "warnings": [], "error": "", "messages": None,
+           "created_at": time.time()}
+    with _AGENT_JOBS_LOCK:
+        _AGENT_JOBS[job_id] = job
+    add_message("user", "text", text=text)
+    threading.Thread(target=_run_agent_job, args=(job,), daemon=True).start()
+    return job_id
+
+
+def confirm_agent_job(job_id, action_id, approve):
+    with _AGENT_JOBS_LOCK:
+        job = _AGENT_JOBS.get(job_id)
+    if not job:
+        return {"ok": False, "error": "job-not-found"}
+    pending = job.get("pending_action") or {}
+    if pending.get("id") != action_id:
+        return {"ok": False, "error": "action-not-found"}
+    if time.time() - pending.get("created_at", 0) > PENDING_TTL_SECS:
+        with _AGENT_JOBS_LOCK:
+            job["pending_action"] = None
+            job["status"] = "error"
+            job["error"] = "انتهت مهلة التأكيد (١٠ دقائق) — أعد الطلب."
+        return {"ok": False, "error": "expired"}
+    name = pending.get("tool")
+    args = pending.get("args") or {}
+    _summary, executor = _DESTRUCTIVE.get(name, (None, None))
+    messages = job.get("messages") or []
+    if approve and executor is not None:
+        _job_step(job, "confirm", f"تم التأكيد — بينفذ: {pending.get('summary')}", "running")
+        try:
+            res = executor(args)
+            result = _clip(redact(json.dumps(res, ensure_ascii=False)), 4000)
+        except Exception as exc:  # noqa: BLE001
+            result = f"خطأ أثناء التنفيذ: {exc}"
+        _job_step(job, "confirm", f"تم التأكيد — بينفذ: {pending.get('summary')}",
+                  "done", _clip(result, 200))
+        messages.append({"role": "tool", "tool_call_id": f"confirm-{action_id}",
+                         "content": result})
+        # Verify the fix when it was a restart: quick health re-check.
+        if name == "request_restart_component":
+            time.sleep(3)
+            try:
+                s = run_health_check(full=False)
+                comp = str(args.get("component") or "")
+                ok_now = {"gateway": s.get("gateway"), "proxy": s.get("proxy"),
+                          "bridge": s.get("bridge"), "tunnel": s.get("tunnel")}.get(comp)
+                messages.append({"role": "tool", "tool_call_id": f"verify-{action_id}",
+                                 "content": f"تحقق بعد التنفيذ: {comp} شغال = {bool(ok_now)}."})
+            except Exception:
+                pass
+    else:
+        _job_step(job, "confirm", f"رفضت: {pending.get('summary')}", "done")
+        messages.append({"role": "tool", "tool_call_id": f"confirm-{action_id}",
+                         "content": "محمد رفض تنفيذ الإجراء المقترح — لا تنفذه، وأكمل الرد بدون تنفيذه."})
+    with _AGENT_JOBS_LOCK:
+        job["pending_action"] = None
+        job["messages"] = messages
+        if job.get("status") == "needs_confirmation":
+            job["status"] = "running"
+    threading.Thread(target=_run_agent_job, args=(job,), daemon=True).start()
+    return {"ok": True, "approved": bool(approve)}
+
+
+# ------------------------------------------------------ media tools -------
+# Multimodal: understand received media + generate audio/video.
+# - Image understanding: free VL model via the proxy (verified live).
+# - Audio/video understanding: local whisper.cpp (base model, on disk).
+# - Audio generation: ttsMP3 AI endpoint (verified live 2026-12-01:
+#   POST makemp3_ai.php with browser Referer/Origin; bare curl 403s).
+# - Video: the locked template pipeline — a template file per video
+#   (videoNN_template.py, run -> videoNN_FINAL.mp4). A NEW number has no
+#   template yet: the tool prepares everything and says what is missing
+#   instead of pretending to build.
+_CURRENT_JOB = {"job": None}
+TTSMP3_URL = "https://ttsmp3.com/makemp3_ai.php"
+TTSMP3_HEADERS = {
+    "Content-Type": "application/x-www-form-urlencoded",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+    "Referer": "https://ttsmp3.com/ai",
+    "Origin": "https://ttsmp3.com",
+}
+WHISPER_CLI = WORKSPACE / "video_tools" / "whisper.cpp" / "build" / "bin" / "whisper-cli"
+# NOTE 2026-12-01: tasak_videos/whisper_base_model.bin is NOT a ggml model
+# (its header is a transformers checkpoint — whisper.cpp fails "bad magic").
+# Real ggml base model downloaded 2026-12-01 from HuggingFace (ggerganov/whisper.cpp).
+WHISPER_MODEL = WORKSPACE / "video_tools" / "whisper.cpp" / "models" / "ggml-base.bin"
+VL_MODEL = "nvidia/nemotron-3.5-super-vl:free"
+
+
+def _upload_path(file_id):
+    meta = find_file(file_id)
+    if not meta:
+        return None, None
+    name = meta.get("name") or ""
+    path = UPLOADS / f"{file_id}_{name}"
+    if not path.exists():
+        alt = meta.get("path")
+        if alt and Path(alt).exists():
+            return Path(alt), meta
+        return None, meta
+    return path, meta
+
+
+def _vision_describe(image_path, question):
+    """One VL model call on a local image file. Uses the job budget when
+    called from inside an agent job. Returns text or an error string."""
+    try:
+        from PIL import Image
+        img = Image.open(image_path)
+        img.thumbnail((1024, 1024))
+        buf = io.BytesIO()
+        img.convert("RGB").save(buf, format="JPEG", quality=85)
+        b64 = base64.b64encode(buf.getvalue()).decode()
+        mime = "image/jpeg"
+    except Exception:
+        try:
+            raw = Path(image_path).read_bytes()
+            b64 = base64.b64encode(raw).decode()
+            mime = mimetypes.guess_type(str(image_path))[0] or "image/jpeg"
+        except Exception as exc:  # noqa: BLE001
+            return f"تعذر قراءة الصورة: {exc}"
+    messages = [{"role": "user", "content": [
+        {"type": "text", "text": question or "صِف هذه الصورة بالعربية باختصار: ماذا تظهر؟"},
+        {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}]}]
+    job = _CURRENT_JOB.get("job")
+    if job is not None:
+        _model, msg = _agent_model_call(job, messages)
+        if _model is None:
+            return f"تعذر وصف الصورة: {msg.get('_error', '')}"
+    else:
+        _status, msg, _u = proxy_agent_chat(VL_MODEL, messages, max_tokens=500)
+        if _status != 200 or not msg or msg.get("_error"):
+            return f"تعذر وصف الصورة: HTTP {_status}"
+    return (msg.get("content") or "").strip() or "لم يرجع الموديل وصفًا."
+
+
+def _tool_describe_image(args):
+    file_id = str(args.get("file_id") or "")
+    question = str(args.get("question") or "")
+    path, meta = _upload_path(file_id)
+    if not path:
+        return "الملف غير موجود — أرسل الصورة أولًا في الشات."
+    return _clip(_vision_describe(path, question), 3000)
+
+
+def _transcribe_file(path, out_dir):
+    """whisper.cpp base model on a wav file. Returns transcript text."""
+    if WHISPER_MODEL is None or not WHISPER_CLI.exists():
+        return None, "نموذج النسخ الصوتي غير مضبوط على هذا السيرفر."
+    wav = Path(out_dir) / "audio16k.wav"
+    rc, _out, err = run(["ffmpeg", "-y", "-v", "error", "-i", str(path),
+                         "-ar", "16000", "-ac", "1", str(wav)], timeout=120)
+    if rc != 0:
+        return None, f"تعذر تجهيز الصوت: {err[:200]}"
+    txt = Path(out_dir) / "audio16k.txt"
+    rc, _out, err = run([str(WHISPER_CLI), "-m", str(WHISPER_MODEL),
+                         "-f", str(wav), "-otxt", "-of", str(Path(out_dir) / "audio16k"),
+                         "-l", "ar", "-t", "2"], timeout=900)
+    if rc != 0 or not txt.exists():
+        return None, f"تعذر النسخ الصوتي: {err[:200]}"
+    try:
+        text = txt.read_text(encoding="utf-8", errors="replace").strip()
+    except Exception as exc:  # noqa: BLE001
+        return None, f"تعذر قراءة النص: {exc}"
+    return text, ""
+
+
+def _tool_transcribe_media(args):
+    file_id = str(args.get("file_id") or "")
+    path, meta = _upload_path(file_id)
+    if not path:
+        return "الملف غير موجود — أرسل الملف الصوتي أولًا في الشات."
+    out_dir = DATA / "transcripts" / file_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    done = out_dir / "transcript.txt"
+    if done.exists():
+        try:
+            return _clip(done.read_text(encoding="utf-8"), 4000)
+        except Exception:
+            pass
+    text, err = _transcribe_file(path, out_dir)
+    if text is None:
+        return err
+    try:
+        done.write_text(text, encoding="utf-8")
+    except Exception:
+        pass
+    return _clip(text or "(لا يوجد كلام واضح في الملف.)", 4000)
+
+
+def _tool_analyze_video(args):
+    file_id = str(args.get("file_id") or "")
+    path, meta = _upload_path(file_id)
+    if not path:
+        return "الملف غير موجود — أرسل الفيديو أولًا في الشات."
+    out_dir = DATA / "transcripts" / file_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    parts = []
+    frame = out_dir / "mid.jpg"
+    rc, _o, _e = run(["ffmpeg", "-y", "-v", "error", "-ss", "2", "-i", str(path),
+                      "-frames:v", "1", str(frame)], timeout=60)
+    if rc == 0 and frame.exists():
+        parts.append("وصف المشهد (منتصف الفيديو):\n" + _vision_describe(frame, "صِف هذا المشهد من فيديو بالعربية باختصار."))
+    else:
+        parts.append("تعذر استخراج إطار من الفيديو.")
+    text, err = _transcribe_file(path, out_dir)
+    parts.append("النص المنطوق:\n" + (text or err))
+    return _clip("\n\n".join(parts), 4000)
+
+
+def _tool_generate_audio(args):
+    text = str(args.get("text") or "").strip()
+    voice = str(args.get("voice") or "achird").strip().lower()
+    if voice not in ("achird", "charon"):
+        voice = "achird"
+    if not text:
+        return "النص فارغ."
+    if len(text) > 900:
+        return "النص طويل جدًا لتوليد مرة واحدة — قسمه لأجزاء أقل من 900 حرف."
+    instruction = ""
+    if VOICE_STYLE_DIR is not None:
+        style_file = VOICE_STYLE_DIR / f"{voice}_style.txt"
+        try:
+            instruction = style_file.read_text(encoding="utf-8").strip()
+        except Exception:
+            pass
+    msg = text.replace("&", " and ")
+    body = urllib.parse.urlencode({"msg": msg, "instruction": instruction,
+                                   "lang": voice.capitalize(), "speed": "1.00",
+                                   "source": "ttsmp3"}).encode()
+    data = None
+    last_err = ""
+    for _attempt in range(3):
+        try:
+            req = urllib.request.Request(TTSMP3_URL, data=body, headers=TTSMP3_HEADERS, method="POST")
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                raw = resp.read()
+            data = json.loads(raw)
+            break
+        except urllib.error.HTTPError as exc:
+            return f"تعذرت خدمة الصوت (HTTP {exc.code}) — جرّب لاحقًا."
+        except Exception as exc:  # noqa: BLE001
+            last_err = f"{type(exc).__name__}: {exc}"
+            time.sleep(2)
+    if data is None:
+        return (f"تعذرت خدمة الصوت: انقطع الاتصال أثناء رد الخدمة ({last_err}) "
+                "بعد 3 محاولات — جرّب لاحقًا.")
+    if data.get("Error") != 0:
+        used = data.get("FreeUsed")
+        limit = data.get("FreeLimit")
+        quota_note = (f" (المستخدم اليوم: {used}/{limit} حرف — الحصة المجانية خلصت وترجع بكرة)"
+                      if used is not None and limit is not None else "")
+        return f"رفضت خدمة الصوت: {data.get('Error')}{quota_note}"
+    url = data.get("URL") or ""
+    if not url:
+        return "خدمة الصوت لم ترجع ملفًا."
+    file_id = secrets.token_hex(8)
+    name = safe_name(f"narration_{voice}") + ".mp3"
+    dest = UPLOADS / f"{file_id}_{name}"
+    try:
+        # ttsMP3's CDN drops mid-transfer often from this VM (proven
+        # 2026-12-01: 5 truncated downloads in a row via urllib, which
+        # cannot resume). Use curl with resume + retries, then verify size.
+        total = 0
+        complete = False
+        last_err = ""
+        for _attempt in range(3):
+            rc, _o, err = run(["curl", "-sL", "--retry", "3", "--retry-all-errors",
+                               "-C", "-", "-o", str(dest), url], timeout=180)
+            if dest.exists():
+                total = dest.stat().st_size
+            if rc == 0 and total > 0:
+                complete = True
+                break
+            last_err = (err or f"curl rc={rc}").strip()[:200]
+        if complete:
+            rc, head, _e = run(["curl", "-sI", "-m", "30", url], timeout=40)
+            want = None
+            for line in (head or "").splitlines():
+                if line.lower().startswith("content-length:"):
+                    try:
+                        want = int(line.split(":", 1)[1].strip())
+                    except Exception:
+                        pass
+            if want is not None and total != want:
+                complete = False
+                last_err = f"ناقص ({total} من {want} بايت)"
+        if not complete:
+            return (f"تعذر تنزيل ملف الصوت كاملًا: {last_err} — "
+                    "الصوت نفسه اتولد على الخدمة لكن التنزيل بيتقطع؛ لا تعيد التوليد، "
+                    "أخبر المستخدم وحاول لاحقًا.")
+    except Exception as exc:  # noqa: BLE001
+        return f"تعذر تنزيل ملف الصوت: {exc}"
+    meta = {"id": file_id, "name": name, "mime": "audio/mpeg", "size": total}
+    add_message("assistant", "file", text=f"سرد {voice}: {text[:80]}",
+                file_meta={**meta, "url": f"/api/file/{file_id}"})
+    used = data.get("FreeUsed")
+    limit = data.get("FreeLimit")
+    left = f" — المتبقي اليوم في ttsMP3: {int(limit) - int(used)} حرف." if used is not None and limit is not None else ""
+    return f"تم توليد السرد ({voice}) ✅ — {total} بايت، ظهر في الشات كملف صوت.{left}"
+
+
+def _video_status(number):
+    """What exists for a video number: script, narration, word times, template, final."""
+    if TASAK_VIDEOS is None:
+        return ({"script": False, "narration": False, "word_times": False,
+                 "template": False, "final": False}, {})
+    base = TASAK_VIDEOS
+    cands = {
+        "script": base / f"video{number}_script.txt",
+        "narration": None,
+        "word_times": base / f"video{number}_word_times.json",
+        "template": base / f"video{number}_template.py",
+        "final": base / f"video{number}_FINAL.mp4",
+    }
+    for p in sorted(base.glob(f"video{number}_narration*.mp3")):
+        cands["narration"] = p
+        break
+    status = {}
+    for key, path in cands.items():
+        if path is None:
+            status[key] = False
+        else:
+            try:
+                status[key] = path.stat().st_size > 0
+            except Exception:
+                status[key] = False
+    return status, cands
+
+
+def _tool_prepare_video_build(args):
+    try:
+        number = int(args.get("video_number"))
+    except Exception:
+        return "رقم الفيديو غير صحيح."
+    voice = str(args.get("voice") or "achird").strip().lower()
+    status, cands = _video_status(number)
+    lines = [f"تجهيز بناء الفيديو {number} (الصوت: {voice}):"]
+    for key, ok in status.items():
+        lines.append(f"- {key}: {'موجود ✅' if ok else 'ناقص ❌'}")
+    missing = [k for k, ok in status.items() if not ok]
+    if "template" in missing:
+        lines.append("لا يوجد قالب (videoNN_template.py) لهذا الرقم بعد — بناء فيديو جديد "
+                     "يحتاج تأليف قالب ومشاهد جديدة، وهي مهمة بناء منفصلة وليست أمرًا واحدًا. "
+                     "الجاهز الآن: السكربت والسرد إن وجدا.")
+    elif missing:
+        lines.append("الناقص: " + ", ".join(missing) + " — جهزه أولًا ثم اطلب البناء.")
+    else:
+        lines.append("كل الملفات جاهزة — اطلب build_short_video للبناء.")
+    return "\n".join(lines)
+
+
+def _tool_build_short_video(args):
+    try:
+        number = int(args.get("video_number"))
+    except Exception:
+        return "رقم الفيديو غير صحيح."
+    status, cands = _video_status(number)
+    if not status.get("template"):
+        return _tool_prepare_video_build(args)
+    missing = [k for k, ok in status.items() if not ok and k != "final"]
+    if missing:
+        return "لا يمكن البناء — الناقص: " + ", ".join(missing) + "."
+    template = cands["template"]
+    rc, out, err = run([sys.executable, str(template)], timeout=1800)
+    final = cands["final"]
+    try:
+        size = final.stat().st_size if final.exists() else 0
+    except Exception:
+        size = 0
+    if rc != 0 or size == 0:
+        return ("فشل بناء الفيديو (exit " + str(rc) + "). آخر سطور الخرج:\n" +
+                _clip((err or out or "")[-1500:], 1500))
+    file_id = secrets.token_hex(8)
+    name = f"video{number}_FINAL.mp4"
+    dest = UPLOADS / f"{file_id}_{name}"
+    try:
+        shutil.copyfile(final, dest)
+    except Exception as exc:  # noqa: BLE001
+        return f"تم البناء لكن تعذر تسليم الملف: {exc}"
+    meta = {"id": file_id, "name": name, "mime": "video/mp4", "size": size}
+    add_message("assistant", "file", text=f"الفيديو {number} — النسخة النهائية",
+                file_meta={**meta, "url": f"/api/file/{file_id}"})
+    return f"تم بناء الفيديو {number} ✅ — {size} بايت، ظهر في الشات كملف قابل للتنزيل."
+
+
+# ------------------------------------------------------- tool registry ------
+def _fn(name, desc, props, required):
+    return {"type": "function",
+            "function": {"name": name, "description": desc,
+                         "parameters": {"type": "object", "properties": props,
+                                        "required": required}}}
+
+
+AGENT_TOOL_DEFS = [
+    _fn("get_server_health", "افحص حالة مكونات السيرفر (البوابة، الوسيط، الجسر، النفق).", {}, []),
+    _fn("get_vm_status", "حالة الجهاز: المعالج والذاكرة والقرص ومدة التشغيل والعمليات والكوتة.", {}, []),
+    _fn("get_quota", "حصة OpenRouter المجانية اليوم: المستخدم والمتبقي وميعاد التجديد.", {}, []),
+    _fn("get_key_account", "بيانات حساب OpenRouter من المفتاح النشط (بدون أي قيمة سرية).", {}, []),
+    _fn("list_models", "الموديلات المجانية المتاحة والموديل الأساسي الحالي.", {}, []),
+    _fn("get_desktop_status", "حالة سطح المكتب الرسومي (VNC + websockify).", {}, []),
+    _fn("read_dostour", "اقرأ من دستور القناة — بدون query يرجع البداية، ومع query يرجع السطور المطابقة.",
+        {"query": {"type": "string", "description": "كلمة أو عبارة للبحث عنها"}}, []),
+    _fn("read_ideas_bank", "اقرأ من بنك أفكار الفيديوهات — بدون query يرجع البداية، ومع query يرجع السطور المطابقة.",
+        {"query": {"type": "string", "description": "كلمة أو عبارة للبحث عنها"}}, []),
+    _fn("read_script", "اقرأ سكربت فيديو برقمه.",
+        {"video_number": {"type": "integer", "description": "رقم الفيديو"}}, ["video_number"]),
+    _fn("check_repetition", "افحص فكرة أو سكربت ضد بنك الأفكار والفيديوهات المنشورة: جديد/قريب/مكرر.",
+        {"idea": {"type": "string", "description": "نص الفكرة أو السكربت"}}, ["idea"]),
+    _fn("get_memory", "اقرأ الحقائق والقرارات والمهام المحفوظة عن محمد.", {}, []),
+    _fn("remember_fact", "احفظ حقيقة أو قرار أو مهمة (بدون مفاتيح أو كلمات سر أبدًا).",
+        {"fact": {"type": "string"}, "kind": {"type": "string", "description": "facts أو decisions أو tasks"}}, ["fact"]),
+    _fn("get_lessons", "اقرأ الدروس المسجلة من أعطال سابقة — استخدمها قبل أي مهمة مشابهة.",
+        {"query": {"type": "string", "description": "كلمات مفتاحية للمهمة أو المكون"}}, []),
+    _fn("record_lesson", "سجل درسًا بعد عطل أو إصلاح: ماذا حدث والسبب الجذري والإصلاح وكيف تتفاداه.",
+        {"lesson": {"type": "string"}}, ["lesson"]),
+    _fn("read_logs", "اقرأ آخر سطور لوجات السيرفر (للتشخيص).", {}, []),
+    _fn("generate_image", "ولّد صورة مجانية من وصف نصي — تظهر في الشات كملف قابل للتنزيل.",
+        {"prompt": {"type": "string", "description": "وصف الصورة بالإنجليزية أفضل"}}, ["prompt"]),
+    _fn("send_box", "ابعت صندوق نص أو كود في الشات مع زر نسخ.",
+        {"box_type": {"type": "string", "description": "text أو code"},
+         "title": {"type": "string"}, "content": {"type": "string"},
+         "language": {"type": "string", "description": "لغة الكود إن وجدت"}}, ["box_type", "content"]),
+    _fn("send_narration_box", "ابعت صندوق سرد بصيغة Instinct: تعليمات الصوت + النص حرفيًا.",
+        {"voice": {"type": "string", "description": "achird أو charon"},
+         "script_text": {"type": "string"}}, ["voice", "script_text"]),
+    _fn("save_prompt", "احفظ برومبت باسم لاستخدامه لاحقًا.",
+        {"name": {"type": "string"}, "text": {"type": "string"},
+         "note": {"type": "string"}}, ["name", "text"]),
+    _fn("list_prompts", "اعرض البرومبتات المحفوظة وأرقام نسخها.", {}, []),
+    _fn("read_prompt", "اقرأ برومبت محفوظًا كاملًا أو سطورًا مطابقة لبحث.",
+        {"name": {"type": "string"}, "query": {"type": "string"}}, ["name"]),
+    _fn("edit_prompt", "عدّل برومبت محفوظًا بتغيير جراحي دقيق — ينشئ نسخة جديدة.",
+        {"name": {"type": "string"}, "old_text": {"type": "string"},
+         "new_text": {"type": "string"}, "note": {"type": "string"}}, ["name", "old_text", "new_text"]),
+    _fn("revert_prompt", "ارجع برومبت محفوظًا إلى النسخة السابقة.",
+        {"name": {"type": "string"}}, ["name"]),
+    _fn("deliver_prompt", "سلّم البرومبت كاملًا بأحدث نسخة كملف قابل للتحميل في الشات.",
+        {"name": {"type": "string"}}, ["name"]),
+    _fn("run_prompt", "نفذ برومبت محفوظًا على مهمة معينة — يرجع نص البرومبت لتنفيذه خطوة بخطوة.",
+        {"name": {"type": "string"}, "task": {"type": "string"}}, ["name"]),
+    _fn("delegate_tasks", "وزع المهمة على وكلاء فرعيين (بحد أقصى 3) يعملون بالتوازي ثم راجع وجمّع نتائجهم. استخدمه فقط لو الطلب فيه أجزاء مستقلة متعددة.",
+        {"subtasks": {"type": "array", "description": "قائمة مهام فرعية",
+                      "items": {"type": "object", "properties": {
+                          "role": {"type": "string", "description": "researcher, script_writer, repetition_checker, image_agent, video_agent, server_checker, summarizer"},
+                          "task": {"type": "string", "description": "المهمة الفرعية كاملة"},
+                          "tools": {"type": "array", "items": {"type": "string"}, "description": "أدوات الوكيل الفرعي (اختياري — افتراضيًا أدوات الدور)"}}}}}, ["subtasks"]),
+    _fn("request_restart_component", "اقترح إعادة تشغيل/إيقاف/تشغيل مكون من السيرفر — ينفذ فقط بعد تأكيد محمد.",
+        {"component": {"type": "string", "description": "gateway أو proxy أو bridge أو tunnel"},
+         "action": {"type": "string", "description": "restart أو stop أو start"}}, ["component"]),
+    _fn("request_run_terminal", "اقترح تنفيذ أمر تيرمينال — ينفذ فقط بعد تأكيد محمد.",
+        {"command": {"type": "string"}}, ["command"]),
+    _fn("request_apply_model", "اقترح تبديل الموديل الأساسي (مجاني فقط) — ينفذ فقط بعد تأكيد محمد.",
+        {"primary": {"type": "string"}, "fallbacks": {"type": "array", "items": {"type": "string"}}}, ["primary"]),
+    _fn("describe_image", "صِف صورة مرفقة في الشات (أو افهم محتواها) — بالنموذج البصري المجاني.",
+        {"file_id": {"type": "string", "description": "معرف الملف المرفق"},
+         "question": {"type": "string", "description": "سؤال عن الصورة"}}, ["file_id"]),
+    _fn("transcribe_media", "حوّل ملف صوت أو فيديو مرفق إلى نص (نسخ صوتي محلي).",
+        {"file_id": {"type": "string"}}, ["file_id"]),
+    _fn("analyze_video", "حلل فيديو مرفق: وصف مشهد + النص المنطوق.",
+        {"file_id": {"type": "string"}}, ["file_id"]),
+    _fn("generate_audio", "ولّد سرد صوتي mp3 من نص عربي (ttsMP3 المجاني، 1000 حرف/يوم مشترك).",
+        {"text": {"type": "string"}, "voice": {"type": "string", "description": "achird أو charon"}}, ["text"]),
+    _fn("prepare_video_build", "جهز بناء فيديو: تحقق من السكربت والسرد وأوقات الكلمات والقالب.",
+        {"video_number": {"type": "integer"}, "voice": {"type": "string"}}, ["video_number"]),
+    _fn("build_short_video", "ابنِ الفيديو من قالبه الجاهز وسلّمه كملف mp4 في الشات.",
+        {"video_number": {"type": "integer"}}, ["video_number"]),
+    _fn("request_restart_desktop", "اقترح إعادة تشغيل سطح المكتب — ينفذ فقط بعد تأكيد محمد.", {}, []),
+]
+
+_READONLY_HANDLERS = {
+    "get_server_health": _tool_get_server_health,
+    "get_vm_status": _tool_get_vm_status,
+    "get_quota": _tool_get_quota,
+    "get_key_account": _tool_get_key_account,
+    "list_models": _tool_list_models,
+    "get_desktop_status": _tool_get_desktop_status,
+    "read_dostour": _tool_read_dostour,
+    "read_ideas_bank": _tool_read_ideas_bank,
+    "read_script": _tool_read_script,
+    "check_repetition": _tool_check_repetition,
+    "get_memory": _tool_get_memory,
+    "remember_fact": _tool_remember_fact,
+    "get_lessons": _tool_get_lessons,
+    "record_lesson": _tool_record_lesson,
+    "read_logs": _tool_read_logs,
+    "generate_image": _tool_generate_image,
+    "send_box": _tool_send_box,
+    "send_narration_box": _tool_send_narration_box,
+    "save_prompt": _tool_save_prompt,
+    "list_prompts": _tool_list_prompts,
+    "read_prompt": _tool_read_prompt,
+    "edit_prompt": _tool_edit_prompt,
+    "revert_prompt": _tool_revert_prompt,
+    "deliver_prompt": _tool_deliver_prompt,
+    "run_prompt": _tool_run_prompt,
+    "describe_image": _tool_describe_image,
+    "transcribe_media": _tool_transcribe_media,
+    "analyze_video": _tool_analyze_video,
+    "generate_audio": _tool_generate_audio,
+    "prepare_video_build": _tool_prepare_video_build,
+    "build_short_video": _tool_build_short_video,
+}
+
+# Destructive requests: name -> (arabic summary builder, executor)
+_DESTRUCTIVE = {
+    "request_restart_component": (
+        lambda a: f"إعادة تشغيل/إيقاف {a.get('component')} ({a.get('action', 'restart')})",
+        _exec_restart_component),
+    "request_run_terminal": (
+        lambda a: f"تنفيذ أمر التيرمينال: {str(a.get('command') or '')[:120]}",
+        _exec_run_terminal),
+    "request_apply_model": (
+        lambda a: f"تبديل الموديل الأساسي إلى {a.get('primary')}",
+        _exec_apply_model),
+    "request_restart_desktop": (
+        lambda a: "إعادة تشغيل سطح المكتب",
+        _exec_restart_desktop),
+}
+
+
 # -------------------------------------------------------------- messages ---
 def load_messages() -> list:
     try:
@@ -1801,6 +3700,14 @@ class Handler(BaseHTTPRequestHandler):
             )
         elif path == "/api/key/account":
             self._send_json({"ok": True, **get_key_account()})
+        elif path == "/api/agent/job":
+            job_id = (parse_qs(urlparse(self.path).query).get("id") or [""])[0]
+            with _AGENT_JOBS_LOCK:
+                job = _AGENT_JOBS.get(job_id)
+            if not job:
+                self._send_json({"ok": False, "error": "job-not-found"}, status=404)
+            else:
+                self._send_json({"ok": True, "job": _job_view(job)})
         elif path == "/api/messages":
             self._send_json({"ok": True, "messages": load_messages()})
         elif path == "/api/qr/status":
@@ -1879,6 +3786,21 @@ class Handler(BaseHTTPRequestHandler):
                         "detail": redact(result.get("detail", "")),
                     }
                 )
+        elif path == "/api/agent":
+            payload = self._read_json()
+            if not payload or not str(payload.get("text", "")).strip():
+                self._send_json({"ok": False, "error": "empty-text"}, status=400)
+                return
+            text = str(payload["text"]).strip()
+            file_id = str(payload.get("file_id") or "") or None
+            job_id = start_agent_job(text, file_id)
+            self._send_json({"ok": True, "job_id": job_id})
+        elif path == "/api/agent/confirm":
+            payload = self._read_json()
+            job_id = str((payload or {}).get("job_id", ""))
+            action_id = str((payload or {}).get("action_id", ""))
+            approve = bool((payload or {}).get("approve"))
+            self._send_json(confirm_agent_job(job_id, action_id, approve))
         elif path == "/api/upload":
             self._handle_upload()
         elif path == "/api/models/apply":

@@ -47,7 +47,7 @@ echo "live URL (tunnel_url.txt): $(cat ~/workspace/android-app/tunnel_url.txt | 
 
 # 1. badging: manifest parses, version 2, launcher activity present
 B=$("$BT/aapt" dump badging "$APK" 2>/dev/null)
-echo "$B" | grep -q "versionCode='10'" && ok "versionCode 10 (1.0.9 direct OpenRouter)" || bad "versionCode is 10"
+echo "$B" | grep -q "versionCode='11'" && ok "versionCode 11 (1.1.0 native clipboard)" || bad "versionCode is 11"
 echo "$B" | grep -q "launchable-activity: name='com.museclaw.app.MainActivity'" && ok "launcher activity = MainActivity" || bad "launcher activity present"
 echo "$B" | grep -q "sdkVersion:'26'" && ok "minSdk 26" || bad "minSdk 26"
 
@@ -72,6 +72,9 @@ done
 for s in "تعذّر فتح الواجهة" "لالتقاط صورة"; do
   grep -aq "$s" classes*.dex 2>/dev/null && ok "dex contains fallback string: $s" || bad "dex contains fallback string: $s"
 done
+# v1.1.0: native clipboard bridge (MuseClawClipboard.copy) compiled in.
+grep -aq "MuseClawClipboard" classes*.dex 2>/dev/null && ok "dex contains MuseClawClipboard" || bad "dex contains MuseClawClipboard"
+grep -aq "android/content/ClipboardManager" classes*.dex 2>/dev/null && ok "dex references ClipboardManager" || bad "dex references ClipboardManager"
 # Layout strings live UTF-8 in the compiled layout file inside the APK
 # (NOT in resources.arsc — that only holds @string references).
 python3 -c "
@@ -116,6 +119,10 @@ grep -q "HEALTH_UNCONDITIONAL_AFTER" "$SRC" && ok "unconditional load after ~20s
 grep -q "startServerHealthCheck" "$SRC" && grep -q "checkHealthz" "$SRC" && grep -q "/healthz" "$SRC" && ok "launch-time server health check (healthz + status strip)" || bad "launch-time server health check"
 grep -q "shouldOverrideUrlLoading" "$SRC" && ok "external links open in system browser" || bad "external links open in system browser"
 grep -q "swipeRefresh ?: return" "$SRC" && bad "onCreate still has ?: return (blank-UI defect)" || ok "no ?: return in onCreate (blank-UI defect fixed)"
+# v1.1.0: native clipboard bridge — one method, ClipboardManager write,
+# no logging of the text (no Log call anywhere near the interface).
+grep -q "MuseClawClipboard" "$SRC" && grep -q "ClipboardManager" "$SRC" && grep -q "setPrimaryClip" "$SRC" && grep -q "ClipData.newPlainText" "$SRC" && ok "native clipboard bridge (MuseClawClipboard.copy via ClipboardManager)" || bad "native clipboard bridge present"
+grep -q "MuseClawClipboard" "$SRC" && ! grep -q "Log\." "$SRC" && ok "no Log calls in MainActivity (clipboard text never logged)" || bad "no Log calls in MainActivity"
 
 # 5. pointer baked (not a tunnel URL) + pointer-resolved URL is live
 # dex must contain the pointer URL and NO tunnel host at all.
