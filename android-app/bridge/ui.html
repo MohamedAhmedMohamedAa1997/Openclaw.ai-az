@@ -1040,6 +1040,25 @@ function uploadFile(file, caption, opts) {
 const MIC_MAX_SEC = 120;
 let recState = null;
 let recPending = null;   // v1.2.2: a mic start awaiting the stream (tap-to-toggle: never cancelled)
+/* v1.2.3: render a getUserMedia failure honestly — name + message, capped
+   so the toast stays readable. 1.2.2 is installed + the OS permission is
+   granted, yet getUserMedia still rejects with a NON-permission error;
+   the generic "try again" hid the cause. The real name (NotReadableError
+   = mic busy, SecurityError = insecure context, AbortError, …) is what
+   names the fix, so it is printed from the first tap. Some WebView
+   builds reject with an empty name — fall back to String(err). */
+function micErrDetail(err) {
+  try {
+    const name = err && err.name ? String(err.name) : "";
+    const msg = err && err.message ? String(err.message) : "";
+    let s = name || "UnknownError";
+    if (msg && msg !== name) s += ": " + msg;
+    if (!name && !msg) { const t = String(err); if (t && t !== "undefined" && t !== "[object Object]") s = t; }
+    return s.length > 140 ? s.slice(0, 137) + "…" : s;
+  } catch (_) { return "UnknownError"; }
+}
+let lastMicStream = null;   // v1.2.3: last acquired stream — stopped before a new request so a leaked track never keeps the mic busy (NotReadableError)
+function stopStreamTracks(s) { try { (s ? s.getTracks() : []).forEach(t => { try { t.stop(); } catch (_) {} }); } catch (_) {} }
 function recTimerText(sec) { return Math.floor(sec / 60) + ":" + String(Math.floor(sec % 60)).padStart(2, "0"); }
 function recEffectiveSec(st) {
   const now = Date.now();
@@ -1051,17 +1070,39 @@ async function micStart(e) {
   if (e) e.preventDefault();
   if (recState || recPending) return;
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { toast("التسجيل الصوتي مش متاح في المتصفح ده"); return; }
+  // v1.2.3: an insecure page rejects getUserMedia with SecurityError —
+  // name it distinctly instead of the generic toast.
+  if (window.isSecureContext === false) { toast("الصفحة مش في سياق آمن — الميكروفون محظور"); return; }
+  // v1.2.3: a track leaked by an earlier aborted start keeps the mic
+  // busy and the next getUserMedia fails NotReadableError — stop it first.
+  if (lastMicStream) { stopStreamTracks(lastMicStream); lastMicStream = null; }
   recPending = true;
   let stream;
-  try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
-  catch (err) {
-    recPending = null;
-    // v1.2.2: name the failure honestly — NotAllowedError means the
-    // permission itself is denied (enable it in app settings); anything
-    // else is a device/read error, not a permission problem.
-    if (err && err.name === "NotAllowedError") toast("الميكروفون مرفوض — فعّله من إعدادات التطبيق");
-    else if (err && err.name === "NotFoundError") toast("لا يوجد ميكروفون متاح على الجهاز");
-    else toast("تعذّر الوصول للميكروفون — جرّب تاني");
+  let retried = false;
+  while (true) {
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); break; }
+    catch (err) {
+      // v1.2.3: one retry on NotReadableError — a track released a moment
+      // ago can still hold the device for a few hundred ms. The native
+      // side grants silently (permission already granted), so no dialog.
+      if (err && err.name === "NotReadableError" && !retried) {
+        retried = true;
+        await new Promise(r => setTimeout(r, 500));
+        continue;
+      }
+      recPending = null;
+      const det = micErrDetail(err);
+      if (err && err.name === "NotAllowedError") toast("الميكروفون مرفوض — فعّله من إعدادات التطبيق (" + det + ")");
+      else if (err && err.name === "NotFoundError") toast("لا يوجد ميكروفون متاح على الجهاز (" + det + ")");
+      else toast("تعذّر الوصول للميكروفون — " + det);
+      return;
+    }
+  }
+  lastMicStream = stream;
+  // v1.2.3: a stream with no audio tracks records silence — fail loudly.
+  if (!stream.getAudioTracks || !stream.getAudioTracks().length) {
+    stopStreamTracks(stream); lastMicStream = null; recPending = null;
+    toast("الميكروفون لم يرجع صوتاً — لا توجد قنوات صوت (NoAudioTracks)");
     return;
   }
   // v1.2.2: tap-to-toggle — a tap is a START and is never cancelled by
@@ -1071,7 +1112,7 @@ async function micStart(e) {
   const mime = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus"].find(t => { try { return MediaRecorder.isTypeSupported(t); } catch (_) { return false; } }) || "";
   let recorder;
   try { recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined); }
-  catch (err) { stream.getTracks().forEach(t => t.stop()); toast("تعذّر بدء التسجيل"); return; }
+  catch (err) { stopStreamTracks(stream); lastMicStream = null; toast("تعذّر بدء التسجيل — " + micErrDetail(err)); return; }
   const chunks = [];
   recorder.ondataavailable = (ev) => { if (ev.data && ev.data.size) chunks.push(ev.data); };
   const btn = $("#btn-mic"), timer = $("#rec-timer"), pauseBtn = $("#btn-rec-pause");
@@ -1086,7 +1127,19 @@ async function micStart(e) {
     if (sec >= MIC_MAX_SEC) micStop(true);
   }, 250);
   recState = { recorder, chunks, stream, tick, startedAt, paused: false, pausedTotal: 0, pauseStartedAt: 0 };
-  recorder.start(250);
+  try { recorder.start(250); }
+  catch (err) {
+    // v1.2.3: a start() throw used to leave recState set + the stream open
+    // (poisoned next tap + busy mic) — clean up fully.
+    clearInterval(tick);
+    recState = null;
+    stopStreamTracks(stream); lastMicStream = null;
+    btn.classList.remove("recording");
+    timer.style.display = "none";
+    if (pauseBtn) pauseBtn.style.display = "none";
+    toast("تعذّر بدء التسجيل — " + micErrDetail(err));
+    return;
+  }
 }
 function micStop(send) {
   if (!recState) return;
@@ -1098,12 +1151,13 @@ function micStop(send) {
   if (pauseBtn) pauseBtn.style.display = "none";
   const durSec = recEffectiveSec(st);
   st.recorder.onstop = () => {
-    st.stream.getTracks().forEach(t => t.stop());
+    stopStreamTracks(st.stream);
+    if (lastMicStream === st.stream) lastMicStream = null;
     if (!send || durSec < 1) { if (send) toast("التسجيل قصير جداً — سجّل أكتر من ثانية"); return; }
     const blob = new Blob(st.chunks, { type: st.recorder.mimeType || "audio/webm" });
     enterReview(blob, durSec);
   };
-  try { st.recorder.stop(); } catch (_) { st.stream.getTracks().forEach(t => t.stop()); }
+  try { st.recorder.stop(); } catch (_) { stopStreamTracks(st.stream); if (lastMicStream === st.stream) lastMicStream = null; }
 }
 function toggleRecPause() {
   const st = recState;
