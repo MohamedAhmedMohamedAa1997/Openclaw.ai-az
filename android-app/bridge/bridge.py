@@ -113,6 +113,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
+from skills_tools import SKILLS_HANDLERS, SKILLS_TOOL_DEFS
+
 HOME = Path.home()
 BASE = HOME / "workspace" / "android-app" / "bridge"
 DATA = BASE / "data"
@@ -3228,6 +3230,7 @@ AGENT_TOOL_DEFS = [
         {"video_number": {"type": "integer"}}, ["video_number"]),
     _fn("request_restart_desktop", "اقترح إعادة تشغيل سطح المكتب — ينفذ فقط بعد تأكيد محمد.", {}, []),
 ]
+AGENT_TOOL_DEFS.extend(SKILLS_TOOL_DEFS)
 
 _READONLY_HANDLERS = {
     "get_server_health": _tool_get_server_health,
@@ -3262,6 +3265,7 @@ _READONLY_HANDLERS = {
     "prepare_video_build": _tool_prepare_video_build,
     "build_short_video": _tool_build_short_video,
 }
+_READONLY_HANDLERS.update(SKILLS_HANDLERS)
 
 # Destructive requests: name -> (arabic summary builder, executor)
 _DESTRUCTIVE = {
@@ -3549,6 +3553,25 @@ def qr_state() -> dict:
         "pngMtime": png_mtime,
         "qrAgeSec": int(time.time() - png_mtime) if png_mtime else None,
     }
+
+
+def log_server_command(cmd: str, outcome: str) -> None:
+    """One line per POST /api/server: timestamp, command word, outcome.
+
+    Command word only (first whitespace-separated token, capped) — never the
+    full body, never tokens/secrets. Written to stdout so it lands in
+    bridge.log next to the stdlib request lines.
+    (2026-12-02, gateway-outage root-cause fix #4: settles any future
+    "who stopped the server" question.)"""
+    words = (cmd or "").split()
+    safe = words[0][:40] if words else "(empty)"
+    try:
+        sys.stdout.write(
+            f"{now_utc().strftime('%d/%b/%Y %H:%M:%S UTC')} /api/server command={safe} {outcome}\n"
+        )
+        sys.stdout.flush()
+    except Exception:
+        pass
 
 
 def write_command(word: str) -> dict:
@@ -4374,9 +4397,12 @@ class Handler(BaseHTTPRequestHandler):
                            "restart-bridge", "restart-tunnel",
                            "stop-gateway", "start-gateway",
                            "stop-proxy", "start-proxy"):
+                log_server_command(cmd, "bad-command")
                 self._send_json({"ok": False, "error": "bad-command"}, status=400)
                 return
-            self._send_json(write_command(cmd))
+            result = write_command(cmd)
+            log_server_command(cmd, "ok" if result.get("ok") else str(result.get("error", "error")))
+            self._send_json(result)
         elif path == "/api/terminal":
             payload = self._read_json()
             command = str((payload or {}).get("command", "")).strip()
