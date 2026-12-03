@@ -3367,6 +3367,14 @@ def save_messages(messages: list) -> None:
         os.replace(tmp, MESSAGES_FILE)
 
 
+def _msg_key(m: dict) -> str:
+    """Same key the app uses for a message (ui.html msgKey): the stored
+    id, or ts|role|text-length for messages without one."""
+    if m.get("id"):
+        return str(m["id"])
+    return f"{m.get('ts', '')}|{m.get('role', '')}|{len(m.get('text') or '')}"
+
+
 def add_message(role: str, kind: str, text: str = "", file_meta: dict | None = None,
                 model: str | None = None, reply_to: str | None = None) -> dict:
     messages = load_messages()
@@ -4389,6 +4397,65 @@ class Handler(BaseHTTPRequestHandler):
                         "detail": redact(result.get("detail", "")),
                     }
                 )
+        elif path == "/api/messages/delete":
+            # Delete ONE message from the app's chat history (2026-12-03):
+            # the app's delete button used to hide the bubble on the
+            # device only (localStorage), so a deleted message came back
+            # on reopen. This removes it from messages.json on disk so
+            # the delete persists across reloads. It touches only the
+            # app's history — never the gateway session, MEMORY,
+            # transcripts, or any database.
+            payload = self._read_json() or {}
+            msg_id = str(payload.get("id") or "").strip()
+            msg_key = str(payload.get("key") or "").strip()
+            if not msg_id and not msg_key:
+                self._send_json({"ok": False, "error": "missing-id"}, status=400)
+                return
+            messages = load_messages()
+            kept = []
+            deleted = 0
+            for m in messages:
+                if msg_id and m.get("id") == msg_id:
+                    deleted += 1
+                    continue
+                if msg_key and _msg_key(m) == msg_key:
+                    deleted += 1
+                    continue
+                kept.append(m)
+            if deleted:
+                save_messages(kept)
+            self._send_json({"ok": True, "deleted": deleted})
+        elif path == "/api/messages/clear":
+            # Delete a RANGE of messages from the app's chat history
+            # (2026-12-03): clear-chat sends {before_ts}; delete-
+            # conversation sends {from_ts, to_ts}. A message is deleted
+            # only if it satisfies every bound given. Same rule as the
+            # single delete — app history only, never the gateway session.
+            payload = self._read_json() or {}
+            before_ts = str(payload.get("before_ts") or "").strip() or None
+            from_ts = str(payload.get("from_ts") or "").strip() or None
+            to_ts = str(payload.get("to_ts") or "").strip() or None
+            if not before_ts and not from_ts and not to_ts:
+                self._send_json({"ok": False, "error": "missing-range"}, status=400)
+                return
+            messages = load_messages()
+            kept = []
+            deleted = 0
+            for m in messages:
+                ts = str(m.get("ts") or "")
+                if before_ts and ts > before_ts:
+                    kept.append(m)
+                    continue
+                if from_ts and ts <= from_ts:
+                    kept.append(m)
+                    continue
+                if to_ts and ts > to_ts:
+                    kept.append(m)
+                    continue
+                deleted += 1
+            if deleted:
+                save_messages(kept)
+            self._send_json({"ok": True, "deleted": deleted})
         elif path == "/api/agent":
             payload = self._read_json()
             if not payload or not str(payload.get("text", "")).strip():

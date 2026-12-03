@@ -339,7 +339,7 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
       <div class="agent-bar">
         <span class="agent-hint" id="agent-hint">الفريق شغال — اكتب وأي رسالة بتوصل للفريق</span>
         <button class="btn ghost" id="btn-convs" title="قايمة المحادثات">المحادثات</button>
-        <button class="btn ghost" id="btn-clear-chat" title="مسح الدردشة الظاهرة من الشاشة بس — الذاكرة والشغل القديم هيفضلوا محفوظين">مسح الدردشة</button>
+        <button class="btn ghost" id="btn-clear-chat" title="مسح الدردشة الظاهرة نهائيًا من سجل التطبيق">مسح الدردشة</button>
       </div>
       <div class="conv-panel" id="conv-panel"></div>
       <div id="messages"></div>
@@ -859,24 +859,29 @@ function bindVoicePlayers(root) {
 const MAX_MSGS = 100;
 let renderedIds = [];   // message keys in DOM order
 let renderedLastDay = "";
-// Display-only chat clear (2026-12-02): hides messages up to this server
-// timestamp from the screen ONLY. It never touches the server, the gateway
-// session, MEMORY.md, transcripts, or any database — the team still answers
-// from full memory after a clear. The marker is the last shown message's
-// server ts (ISO strings compare chronologically); it persists in
-// localStorage (device display state only) so the cleared view survives a reload.
+// Chat clear (2026-12-02 display-only, 2026-12-03 server delete): deletes
+// messages up to this server timestamp from the server's messages.json
+// (POST /api/messages/clear) so a cleared chat never comes back on reopen.
+// It never touches the gateway session, MEMORY.md, transcripts, or any
+// database — the team still answers from full memory after a clear. The
+// localStorage marker is kept as a fallback if the server call fails.
 let clearedBeforeTs = "";
 try { clearedBeforeTs = localStorage.getItem("museclaw-cleared-before-ts") || ""; } catch (e) {}
-// Per-message display-only hide (2026-12-02): same rule as clear-all —
-// screen only, never memory. Keys persist in localStorage (device only).
+// Per-message delete (2026-12-02 display-only, 2026-12-03 server delete):
+// removes the message from the server's messages.json (POST
+// /api/messages/delete) so it never comes back on reopen. Same rule as
+// clear-all — never the gateway memory. Keys persist in localStorage as
+// a fallback if the server call fails.
 let hiddenMsgKeys = new Set();
 try { hiddenMsgKeys = new Set(JSON.parse(localStorage.getItem("museclaw-hidden-msgs") || "[]")); } catch (e) { hiddenMsgKeys = new Set(); }
-// Conversations (2026-12-02): DISPLAY-ONLY organisation of the single
-// server message store. A conversation is a time segment of the shown
-// list; creating, renaming, or deleting one never touches the server,
-// the gateway session, MEMORY.md, transcripts, or any database — the team
-// still answers from full memory about any deleted conversation's topics.
-// All conversation state lives in localStorage (device display state only).
+// Conversations (2026-12-02): organisation of the single server message
+// store. A conversation is a time segment of the shown list; creating or
+// renaming one never touches the server. Deleting one (2026-12-03) also
+// deletes its messages from the server's messages.json (POST
+// /api/messages/clear with the segment range) so they never come back on
+// reopen. It never touches the gateway session, MEMORY.md, transcripts,
+// or any database — the team still answers from full memory about any
+// deleted conversation's topics. Conversation state lives in localStorage.
 const CONVS_KEY = "museclaw-convs";
 const CONVS_HIDDEN_KEY = "museclaw-hidden-convs";
 let convs = [];
@@ -912,7 +917,7 @@ function renderConvList() {
     rn.className = "conv-act"; rn.textContent = "✎"; rn.title = "تسمية المحادثة";
     rn.addEventListener("click", (e) => { e.stopPropagation(); renameConv(c.id); });
     const del = document.createElement("button");
-    del.className = "conv-act"; del.textContent = "×"; del.title = "حذف المحادثة (العرض بس — الذاكرة محفوظة)";
+    del.className = "conv-act"; del.textContent = "×"; del.title = "حذف المحادثة نهائيًا من سجل التطبيق";
     del.addEventListener("click", (e) => { e.stopPropagation(); deleteConv(c.id); });
     row.appendChild(t); row.appendChild(rn); row.appendChild(del);
     panel.appendChild(row);
@@ -947,19 +952,30 @@ function renameConv(id) {
   if (trimmed) c.customTitle = trimmed; else delete c.customTitle;
   saveConvs(); renderConvList();
 }
-function deleteConv(id) {
+async function deleteConv(id) {
   const c = convs.find(x => x.id === id);
   if (!c) return;
-  if (!window.confirm("احذف المحادثة دي من القايمة؟\nده بيمسح العرض بس — رسايلها ومواضيعها هيفضلوا محفوظين في الذاكرة، ولو سألت عن أي موضوع كان فيها هرد عليك عادي.")) return;
+  if (!window.confirm("احذف المحادثة دي نهائيًا من سجل التطبيق؟\nرسايلها مش هترجع تاني لما تفتح التطبيق.")) return;
   const last = lastRenderedList[lastRenderedList.length - 1];
   const boundary = (last && last.ts) ? last.ts : new Date().toISOString();
   if (!c.toTs) c.toTs = boundary;
+  // Delete the conversation's messages from the server first, so they
+  // never come back on reopen. The local list bookkeeping follows.
+  try {
+    const body = {};
+    if (c.fromTs) body.from_ts = c.fromTs;
+    if (c.toTs) body.to_ts = c.toTs;
+    await api("/api/messages/clear", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body) });
+  } catch (e) {
+    toast("تعذّر مسح رسايل المحادثة من السيرفر — اتشالت من القايمة بس");
+  }
   hiddenConvIds.add(id);
   if (selectedConvId === id) selectedConvId = null;
   if (!currentConv() || hiddenConvIds.has(currentConv().id)) {
     convs.push({ id: "c" + Date.now(), title: "محادثة جديدة", fromTs: boundary, toTs: null });
   }
   saveConvs(); renderConvList(); renderMessages(lastRenderedList); scrollChatToBottom();
+  await loadMessages();
 }
 // Quote-reply target (2026-12-02): the message being replied to. Its text
 // rides with the sent message as reply_to (stored on the user message and
@@ -1024,12 +1040,12 @@ function makeMsgEl(m, animate) {
   if (m.text) inner += `<div class="mtext">${linkify(m.text)}</div>`;
   const ticks = m.role === "user" ? `<span class="ticks">✓✓</span>` : "";
   const model = m.model ? `<span class="model-tag">${esc(m.model.split("/").pop())}</span>` : "";
-  inner += `<div class="mtime">${model}<span>${fmtTime(m.ts)}</span>${ticks}<button class="msg-reply" title="رد على الرسالة" aria-label="رد على الرسالة">رد</button><button class="msg-del" title="مسح الرسالة من الشاشة (العرض بس — الذاكرة محفوظة)" aria-label="مسح الرسالة">×</button></div>`;
+  inner += `<div class="mtime">${model}<span>${fmtTime(m.ts)}</span>${ticks}<button class="msg-reply" title="رد على الرسالة" aria-label="رد على الرسالة">رد</button><button class="msg-del" title="مسح الرسالة نهائيًا من سجل التطبيق" aria-label="مسح الرسالة">×</button></div>`;
   div.innerHTML = inner;
   const repBtn = div.querySelector(".msg-reply");
   if (repBtn) repBtn.addEventListener("click", (e) => { e.stopPropagation(); setReplyTarget(m); });
   const delBtn = div.querySelector(".msg-del");
-  if (delBtn) delBtn.addEventListener("click", (e) => { e.stopPropagation(); hideMessage(msgKey(m)); });
+  if (delBtn) delBtn.addEventListener("click", (e) => { e.stopPropagation(); hideMessage(m); });
   bindVoicePlayers(div);
   return div;
 }
@@ -1114,28 +1130,47 @@ async function loadMessages() {
   }
   catch (e) { /* gate handles auth; transient errors stay silent */ }
 }
-// Display-only clear: hides the shown chat from the screen and starts a
-// fresh view. It calls NO api — there is no server delete to call (the
-// bridge has no delete-messages endpoint at all) — and it never touches
-// the gateway session, MEMORY.md, transcripts, or any database.
-function clearChatDisplay() {
-  if (!window.confirm("امسح الدردشة الظاهرة؟\nده بيمسح العرض بس من الشاشة — الذاكرة وكل الشغل القديم هيفضلوا محفوظين، ولو سألت عن أي موضوع قديم هرد عليك من الذاكرة عادي.")) return;
+// Clear the shown chat for real (2026-12-03): deletes the messages from
+// the server's messages.json (POST /api/messages/clear) so they never come
+// back on reopen. The localStorage marker is kept as a fallback if the
+// server call fails. It never touches the gateway session, MEMORY.md,
+// transcripts, or any database.
+async function clearChatDisplay() {
   const last = lastRenderedList[lastRenderedList.length - 1];
-  if (last && last.ts) {
-    clearedBeforeTs = last.ts;
-    try { localStorage.setItem("museclaw-cleared-before-ts", clearedBeforeTs); } catch (e) {}
-  }
+  if (!last || !last.ts) return;
+  if (!window.confirm("امسح الدردشة الظاهرة نهائيًا من سجل التطبيق؟\nمش هترجع تاني لما تفتح التطبيق.")) return;
+  clearedBeforeTs = last.ts;
+  try { localStorage.setItem("museclaw-cleared-before-ts", clearedBeforeTs); } catch (e) {}
   renderMessages(lastRenderedList);
+  try {
+    await api("/api/messages/clear", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ before_ts: last.ts }) });
+    await loadMessages();
+  } catch (e) {
+    toast("تعذّر مسح الدردشة من السيرفر — اتخفت من الشاشة بس");
+  }
 }
-// Display-only hide of ONE message (either side): hides the bubble from
-// the screen only. Same rule as clear-all — no api call, no memory touch;
-// the message's content and meaning stay in the gateway memory, so asking
-// about its topic afterwards still gets a normal answer.
-function hideMessage(key) {
-  if (!window.confirm("امسح الرسالة دي من الشاشة؟\nده بيمسح العرض بس — محتواها ومعناها هيفضلوا محفوظين في الذاكرة، ولو سألت عن موضوعها هرد عليك عادي.")) return;
+// Delete ONE message for real (2026-12-03): removes it from the server's
+// messages.json (POST /api/messages/delete) so it never comes back on
+// reopen. The localStorage hide is kept as a fallback if the server call
+// fails. Same rule as clear-all — never the gateway memory.
+async function hideMessage(m) {
+  const key = msgKey(m);
+  if (!window.confirm("امسح الرسالة دي نهائيًا من سجل التطبيق؟\nمش هترجع تاني لما تفتح التطبيق.")) return;
   hiddenMsgKeys.add(key);
   try { localStorage.setItem("museclaw-hidden-msgs", JSON.stringify([...hiddenMsgKeys].slice(-500))); } catch (e) {}
   renderMessages(lastRenderedList);
+  try {
+    const body = {};
+    if (m.id) body.id = m.id; else body.key = key;
+    const d = await api("/api/messages/delete", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body) });
+    if (d && d.deleted) {
+      hiddenMsgKeys.delete(key);
+      try { localStorage.setItem("museclaw-hidden-msgs", JSON.stringify([...hiddenMsgKeys].slice(-500))); } catch (e) {}
+    }
+    await loadMessages();
+  } catch (e) {
+    toast("تعذّر مسح الرسالة من السيرفر — اتخفت من الشاشة بس");
+  }
 }
 function typingOn() {
   const box = $("#messages");
