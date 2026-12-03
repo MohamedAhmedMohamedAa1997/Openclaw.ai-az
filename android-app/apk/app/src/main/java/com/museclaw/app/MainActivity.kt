@@ -443,7 +443,8 @@ class MainActivity : AppCompatActivity() {
     private fun setBridgeInfo(url: String?, host: String?) {
         if (url != null && host != null) {
             getSharedPreferences("museclaw", MODE_PRIVATE)
-                .edit().putString("last_bridge_url", url).apply()
+                .edit().putString("last_bridge_url", url)
+                .putLong("last_bridge_url_ts", System.currentTimeMillis()).apply()
             bridgeInfo = BridgeInfo(url, host)
         } else {
             bridgeInfo = null
@@ -500,9 +501,27 @@ class MainActivity : AppCompatActivity() {
         return null
     }
 
-    private fun resolveBridgeUrl(): String? {
+    // v1.3.0: the pointer (tunnel.json) holds the static Worker
+    // front-door URL — it never changes. A fresh cached URL (TTL 24 h
+    // from the last network fetch) skips the GitHub fetch entirely:
+    // faster launch, less data, less battery. A forced refresh
+    // (auto-retry) or an expired cache fetches from GitHub as before.
+    // The fast path sets the volatile snapshot directly so the fetch
+    // timestamp is NOT refreshed (the TTL is real, not sliding).
+    private fun resolveBridgeUrl(forceRefresh: Boolean = false): String? {
         val prefs = getSharedPreferences("museclaw", MODE_PRIVATE)
         val cached = prefs.getString("last_bridge_url", null)
+        if (!forceRefresh && !cached.isNullOrBlank()) {
+            val cachedTs = prefs.getLong("last_bridge_url_ts", 0L)
+            if (System.currentTimeMillis() - cachedTs < 24L * 60 * 60 * 1000) {
+                val fallback = cached.trim().trimEnd('/')
+                val host = try { java.net.URL(fallback).host } catch (_: Throwable) { null }
+                if (host != null) {
+                    bridgeInfo = BridgeInfo(fallback, host)
+                    return fallback
+                }
+            }
+        }
         repeat(3) { attempt ->
             try {
                 val body = fetchPointerText()
@@ -1090,7 +1109,11 @@ class MainActivity : AppCompatActivity() {
                 conn = url.openConnection() as HttpURLConnection
                 conn.requestMethod = "GET"
                 conn.instanceFollowRedirects = false
-                conn.connectTimeout = 30_000
+                // v1.3.0: connect must be fast (serveo answers in ~1 s);
+                // a 30 s connect timeout held the radio on a dead
+                // connection. readTimeout stays 60 s: the gateway team
+                // turn behind /api/chat takes ~33 s.
+                conn.connectTimeout = 10_000
                 conn.readTimeout = 60_000
                 conn.setRequestProperty("serveo-skip-browser-warning", "true")
                 try {
@@ -1304,7 +1327,7 @@ class MainActivity : AppCompatActivity() {
                 // mid-retry must be picked up); network never runs on the
                 // UI thread. The load itself goes back to the UI thread.
                 Thread({
-                    try { resolveBridgeUrl() } catch (_: Throwable) { }
+                    try { resolveBridgeUrl(true) } catch (_: Throwable) { }
                     runOnUiThread {
                         try {
                             val u = bridgeUrl

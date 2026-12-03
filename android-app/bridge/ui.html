@@ -90,9 +90,22 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
 .msg{max-width:82%;padding:7px 10px 5px;border-radius:14px;box-shadow:var(--shadow);position:relative;word-break:break-word;content-visibility:auto;contain-intrinsic-size:auto 64px}
 /* ---------- agent mode ---------- */
 .agent-bar{flex:none;display:flex;align-items:center;gap:10px;padding:8px 14px;background:var(--panel);border-bottom:1px solid var(--border);font-size:13px;color:var(--text2)}
-.agent-toggle{display:flex;align-items:center;gap:6px;cursor:pointer;font-weight:600;color:var(--text)}
-.agent-toggle input{accent-color:var(--accent);width:16px;height:16px}
 .agent-hint{flex:1;color:var(--muted);font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.conv-panel{flex:none;background:var(--panel);border-bottom:1px solid var(--border);padding:8px 12px;display:none;max-height:220px;overflow:auto}
+.conv-panel.show{display:block}
+.conv-row{display:flex;align-items:center;gap:8px;padding:7px 8px;border-radius:8px;cursor:pointer}
+.conv-row:hover{background:rgba(0,0,0,.05)}
+.conv-row.sel{background:var(--accent-soft)}
+.conv-title{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:13.5px}
+.conv-act{border:0;background:none;color:var(--muted);cursor:pointer;font-size:13px;padding:2px 5px}
+.conv-new{width:100%;margin-top:6px}
+.msg .quote{border-inline-start:3px solid var(--accent);background:rgba(0,0,0,.06);border-radius:6px;padding:4px 8px;margin-bottom:4px;font-size:12.5px;color:var(--text2);white-space:pre-wrap;word-break:break-word}
+.msg .msg-reply{opacity:.35;border:0;background:none;color:var(--muted);cursor:pointer;font-size:12px;line-height:1;padding:2px 4px}
+.msg:hover .msg-reply,.msg-reply:focus{opacity:1}
+.reply-bar{flex:none;display:none;align-items:center;gap:8px;background:var(--panel);border-top:1px solid var(--border);padding:6px 12px;font-size:12.5px;color:var(--text2)}
+.reply-bar.show{display:flex}
+.reply-bar .rq{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border-inline-start:3px solid var(--accent);padding-inline-start:8px}
+.reply-bar button{border:0;background:none;color:var(--muted);cursor:pointer;font-size:16px}
 .agent-steps{flex:none;margin:8px 12px 0;background:var(--panel);border:1px solid var(--border);border-radius:var(--r-md);box-shadow:var(--shadow);padding:10px 12px;font-size:13.5px;display:none}
 .agent-steps.show{display:block}
 .agent-steps h3{margin:0 0 6px;font-size:13.5px;color:var(--text)}
@@ -121,6 +134,8 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
 .msg .mtime{font-size:11px;color:var(--muted);text-align:end;margin-top:2px;display:flex;justify-content:flex-end;gap:4px;align-items:center}
 .msg .mtime .ticks{color:#53bdeb;font-weight:700;letter-spacing:-2px}
 .msg .model-tag{font-size:11px;color:var(--muted)}
+.msg .msg-del{opacity:.35;border:0;background:none;color:var(--muted);cursor:pointer;font-size:14px;line-height:1;padding:2px 4px}
+.msg:hover .msg-del,.msg-del:focus{opacity:1}
 .msg img.att{border-radius:10px;display:block;margin-bottom:4px}
 .msg video.att,.msg audio.att{width:100%;border-radius:10px;display:block;margin-bottom:4px}
 .file-chip{display:flex;align-items:center;gap:10px;background:rgba(0,0,0,.05);border-radius:10px;padding:9px 10px;margin-bottom:4px}
@@ -322,9 +337,11 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
     <!-- ================= Chat ================= -->
     <section class="view active" id="view-chat">
       <div class="agent-bar">
-        <label class="agent-toggle"><input type="checkbox" id="agent-mode"> <span>وضع الوكيل</span></label>
-        <span class="agent-hint" id="agent-hint">شات عادي — فعّل وضع الوكيل عشان ينفذ مهام بالأدوات</span>
+        <span class="agent-hint" id="agent-hint">الفريق شغال — اكتب وأي رسالة بتوصل للفريق</span>
+        <button class="btn ghost" id="btn-convs" title="قايمة المحادثات">المحادثات</button>
+        <button class="btn ghost" id="btn-clear-chat" title="مسح الدردشة الظاهرة من الشاشة بس — الذاكرة والشغل القديم هيفضلوا محفوظين">مسح الدردشة</button>
       </div>
+      <div class="conv-panel" id="conv-panel"></div>
       <div id="messages"></div>
       <div class="agent-steps" id="agent-steps"><h3>الوكيل شغال…</h3><div id="agent-steps-list"></div><div class="agent-quota" id="agent-quota"></div><div class="confirm-row" id="agent-confirm" style="display:none"></div></div>
       <div class="upload-prog" id="upload-prog"><span id="upload-label"></span><div class="track"><div class="fill" id="upload-fill"></div></div></div>
@@ -338,6 +355,7 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
         <button class="rr-btn rr-cancel" id="btn-rr-cancel" title="إلغاء" aria-label="إلغاء">✕</button>
         <audio id="rr-audio" preload="metadata" style="display:none"></audio>
       </div>
+      <div class="reply-bar" id="reply-bar"><span class="rq" id="reply-quote"></span><button id="btn-reply-cancel" title="إلغاء الرد" aria-label="إلغاء الرد">✕</button></div>
       <div class="composer">
         <div class="box">
           <textarea id="input" rows="1" placeholder="اكتب رسالة…"></textarea>
@@ -705,9 +723,10 @@ async function api(path, opts = {}) {
   for (let attempt = 0; attempt < 3; attempt++) {
     // A request that stalls (slow fallback tunnel) must never hang the UI
     // forever: fetch has no timeout of its own, so a stuck poll would pile
-    // up behind the next interval ticks. 12 s, then abort and retry.
+    // up behind the next interval ticks. 12 s by default, then abort and
+    // retry; a call may pass opts.timeout (ms) for a longer budget.
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 12000);
+    const timer = setTimeout(() => ctrl.abort(), opts.timeout || 12000);
     try {
       const res = await fetch(path, {
         ...opts,
@@ -724,6 +743,9 @@ async function api(path, opts = {}) {
       throw new Error(data.error || ("HTTP " + res.status));
     } catch (e) {
       if (e.message === "unauthorized") throw e;
+      // A team chat call that timed out must not re-run the whole team
+      // turn: the caller asked for no retry on timeout.
+      if (e.name === "AbortError" && opts.noRetryOnTimeout) throw e;
       lastErr = e;
       if (attempt < 2) {
         await new Promise(r => setTimeout(r, 1500 * (attempt + 1)));
@@ -837,6 +859,121 @@ function bindVoicePlayers(root) {
 const MAX_MSGS = 100;
 let renderedIds = [];   // message keys in DOM order
 let renderedLastDay = "";
+// Display-only chat clear (2026-12-02): hides messages up to this server
+// timestamp from the screen ONLY. It never touches the server, the gateway
+// session, MEMORY.md, transcripts, or any database — the team still answers
+// from full memory after a clear. The marker is the last shown message's
+// server ts (ISO strings compare chronologically); it persists in
+// localStorage (device display state only) so the cleared view survives a reload.
+let clearedBeforeTs = "";
+try { clearedBeforeTs = localStorage.getItem("museclaw-cleared-before-ts") || ""; } catch (e) {}
+// Per-message display-only hide (2026-12-02): same rule as clear-all —
+// screen only, never memory. Keys persist in localStorage (device only).
+let hiddenMsgKeys = new Set();
+try { hiddenMsgKeys = new Set(JSON.parse(localStorage.getItem("museclaw-hidden-msgs") || "[]")); } catch (e) { hiddenMsgKeys = new Set(); }
+// Conversations (2026-12-02): DISPLAY-ONLY organisation of the single
+// server message store. A conversation is a time segment of the shown
+// list; creating, renaming, or deleting one never touches the server,
+// the gateway session, MEMORY.md, transcripts, or any database — the team
+// still answers from full memory about any deleted conversation's topics.
+// All conversation state lives in localStorage (device display state only).
+const CONVS_KEY = "museclaw-convs";
+const CONVS_HIDDEN_KEY = "museclaw-hidden-convs";
+let convs = [];
+let hiddenConvIds = new Set();
+let selectedConvId = null;
+try { convs = JSON.parse(localStorage.getItem(CONVS_KEY) || "[]"); } catch (e) { convs = []; }
+try { hiddenConvIds = new Set(JSON.parse(localStorage.getItem(CONVS_HIDDEN_KEY) || "[]")); } catch (e) { hiddenConvIds = new Set(); }
+if (!Array.isArray(convs) || !convs.length) convs = [{ id: "c0", title: "المحادثة", fromTs: "", toTs: null }];
+function saveConvs() { try { localStorage.setItem(CONVS_KEY, JSON.stringify(convs)); localStorage.setItem(CONVS_HIDDEN_KEY, JSON.stringify([...hiddenConvIds])); } catch (e) {} }
+function currentConv() { return convs.find(c => !c.toTs) || convs[convs.length - 1]; }
+function selectedConv() { return convs.find(c => c.id === selectedConvId) || currentConv(); }
+function convAutoTitle(c) {
+  if (c.customTitle) return c.customTitle;
+  const inRange = lastRenderedList.filter(m => (!c.fromTs || (m.ts || "") > c.fromTs) && (!c.toTs || (m.ts || "") <= c.toTs));
+  const firstUser = inRange.find(m => m.role === "user" && m.text);
+  if (firstUser) return firstUser.text.trim().slice(0, 28);
+  return c.title || "محادثة جديدة";
+}
+function scrollChatToBottom() { const box = $("#messages"); if (box) box.scrollTop = box.scrollHeight; }
+function renderConvList() {
+  const panel = $("#conv-panel");
+  if (!panel) return;
+  panel.innerHTML = "";
+  const sel = selectedConv();
+  for (const c of convs.filter(x => !hiddenConvIds.has(x.id))) {
+    const row = document.createElement("div");
+    row.className = "conv-row" + (sel && sel.id === c.id ? " sel" : "");
+    const t = document.createElement("span");
+    t.className = "conv-title";
+    t.textContent = convAutoTitle(c);
+    t.addEventListener("click", () => selectConv(c.id));
+    const rn = document.createElement("button");
+    rn.className = "conv-act"; rn.textContent = "✎"; rn.title = "تسمية المحادثة";
+    rn.addEventListener("click", (e) => { e.stopPropagation(); renameConv(c.id); });
+    const del = document.createElement("button");
+    del.className = "conv-act"; del.textContent = "×"; del.title = "حذف المحادثة (العرض بس — الذاكرة محفوظة)";
+    del.addEventListener("click", (e) => { e.stopPropagation(); deleteConv(c.id); });
+    row.appendChild(t); row.appendChild(rn); row.appendChild(del);
+    panel.appendChild(row);
+  }
+  const nb = document.createElement("button");
+  nb.className = "btn ghost conv-new"; nb.textContent = "＋ محادثة جديدة";
+  nb.addEventListener("click", newChat);
+  panel.appendChild(nb);
+}
+function selectConv(id) {
+  selectedConvId = id;
+  renderConvList();
+  renderMessages(lastRenderedList);
+  scrollChatToBottom();
+}
+function newChat() {
+  const last = lastRenderedList[lastRenderedList.length - 1];
+  const boundary = (last && last.ts) ? last.ts : new Date().toISOString();
+  const cur = currentConv();
+  if (cur) cur.toTs = boundary;
+  const nc = { id: "c" + Date.now(), title: "محادثة جديدة", fromTs: boundary, toTs: null };
+  convs.push(nc);
+  selectedConvId = nc.id;
+  saveConvs(); renderConvList(); renderMessages(lastRenderedList); scrollChatToBottom();
+}
+function renameConv(id) {
+  const c = convs.find(x => x.id === id);
+  if (!c) return;
+  const name = window.prompt("اسم المحادثة:", convAutoTitle(c));
+  if (name === null) return;
+  const trimmed = name.trim().slice(0, 60);
+  if (trimmed) c.customTitle = trimmed; else delete c.customTitle;
+  saveConvs(); renderConvList();
+}
+function deleteConv(id) {
+  const c = convs.find(x => x.id === id);
+  if (!c) return;
+  if (!window.confirm("احذف المحادثة دي من القايمة؟\nده بيمسح العرض بس — رسايلها ومواضيعها هيفضلوا محفوظين في الذاكرة، ولو سألت عن أي موضوع كان فيها هرد عليك عادي.")) return;
+  const last = lastRenderedList[lastRenderedList.length - 1];
+  const boundary = (last && last.ts) ? last.ts : new Date().toISOString();
+  if (!c.toTs) c.toTs = boundary;
+  hiddenConvIds.add(id);
+  if (selectedConvId === id) selectedConvId = null;
+  if (!currentConv() || hiddenConvIds.has(currentConv().id)) {
+    convs.push({ id: "c" + Date.now(), title: "محادثة جديدة", fromTs: boundary, toTs: null });
+  }
+  saveConvs(); renderConvList(); renderMessages(lastRenderedList); scrollChatToBottom();
+}
+// Quote-reply target (2026-12-02): the message being replied to. Its text
+// rides with the sent message as reply_to (stored on the user message and
+// shown as a quote block); the agent receives it as context.
+let replyTarget = null;
+function setReplyTarget(m) {
+  replyTarget = { key: msgKey(m), text: (m.text || "").slice(0, 300), role: m.role };
+  const q = $("#reply-quote");
+  q.textContent = "رداً على " + (m.role === "user" ? "رسالتك" : "رد الوكيل") + ": " + replyTarget.text;
+  $("#reply-bar").classList.add("show");
+  $("#input").focus();
+}
+function clearReplyTarget() { replyTarget = null; $("#reply-bar").classList.remove("show"); }
+let lastRenderedList = [];
 function msgKey(m) { return m.id || (m.ts + "|" + m.role + "|" + (m.text || "").length); }
 function makeDaySep(day) {
   const sep = document.createElement("div");
@@ -883,11 +1020,16 @@ function makeMsgEl(m, animate) {
   let inner = "";
   if (m.kind === "box" && m.box) inner += boxHtml(m);
   if (m.kind === "file" && m.file) inner += fileHtml(m.file);
+  if (m.reply_to) inner += `<div class="quote">رداً على: ${esc(m.reply_to)}</div>`;
   if (m.text) inner += `<div class="mtext">${linkify(m.text)}</div>`;
   const ticks = m.role === "user" ? `<span class="ticks">✓✓</span>` : "";
   const model = m.model ? `<span class="model-tag">${esc(m.model.split("/").pop())}</span>` : "";
-  inner += `<div class="mtime">${model}<span>${fmtTime(m.ts)}</span>${ticks}</div>`;
+  inner += `<div class="mtime">${model}<span>${fmtTime(m.ts)}</span>${ticks}<button class="msg-reply" title="رد على الرسالة" aria-label="رد على الرسالة">رد</button><button class="msg-del" title="مسح الرسالة من الشاشة (العرض بس — الذاكرة محفوظة)" aria-label="مسح الرسالة">×</button></div>`;
   div.innerHTML = inner;
+  const repBtn = div.querySelector(".msg-reply");
+  if (repBtn) repBtn.addEventListener("click", (e) => { e.stopPropagation(); setReplyTarget(m); });
+  const delBtn = div.querySelector(".msg-del");
+  if (delBtn) delBtn.addEventListener("click", (e) => { e.stopPropagation(); hideMessage(msgKey(m)); });
   bindVoicePlayers(div);
   return div;
 }
@@ -910,6 +1052,11 @@ function trimRendered(box) {
   return removed;
 }
 function renderMessages(list) {
+  lastRenderedList = list;
+  if (clearedBeforeTs) list = list.filter(m => (m.ts || "") > clearedBeforeTs);
+  if (hiddenMsgKeys.size) list = list.filter(m => !hiddenMsgKeys.has(msgKey(m)));
+  const sel = selectedConv();
+  if (sel) list = list.filter(m => (!sel.fromTs || (m.ts || "") > sel.fromTs) && (!sel.toTs || (m.ts || "") <= sel.toTs));
   const box = $("#messages");
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 120;
   const keys = list.map(msgKey);
@@ -955,9 +1102,40 @@ function renderMessages(list) {
   renderedIds = shown.map(msgKey);
   if (nearBottom) box.scrollTo({top: box.scrollHeight, behavior: "smooth"});
 }
+// The chat always opens at the latest message (2026-12-02): after the
+// first load, jump to the bottom instantly (later polls only follow the
+// bottom when the user is already near it — renderMessages handles that).
+let firstLoadScrolled = false;
 async function loadMessages() {
-  try { const d = await api("/api/messages"); renderMessages(d.messages || []); }
+  try {
+    const d = await api("/api/messages");
+    renderMessages(d.messages || []);
+    if (!firstLoadScrolled) { firstLoadScrolled = true; scrollChatToBottom(); }
+  }
   catch (e) { /* gate handles auth; transient errors stay silent */ }
+}
+// Display-only clear: hides the shown chat from the screen and starts a
+// fresh view. It calls NO api — there is no server delete to call (the
+// bridge has no delete-messages endpoint at all) — and it never touches
+// the gateway session, MEMORY.md, transcripts, or any database.
+function clearChatDisplay() {
+  if (!window.confirm("امسح الدردشة الظاهرة؟\nده بيمسح العرض بس من الشاشة — الذاكرة وكل الشغل القديم هيفضلوا محفوظين، ولو سألت عن أي موضوع قديم هرد عليك من الذاكرة عادي.")) return;
+  const last = lastRenderedList[lastRenderedList.length - 1];
+  if (last && last.ts) {
+    clearedBeforeTs = last.ts;
+    try { localStorage.setItem("museclaw-cleared-before-ts", clearedBeforeTs); } catch (e) {}
+  }
+  renderMessages(lastRenderedList);
+}
+// Display-only hide of ONE message (either side): hides the bubble from
+// the screen only. Same rule as clear-all — no api call, no memory touch;
+// the message's content and meaning stay in the gateway memory, so asking
+// about its topic afterwards still gets a normal answer.
+function hideMessage(key) {
+  if (!window.confirm("امسح الرسالة دي من الشاشة؟\nده بيمسح العرض بس — محتواها ومعناها هيفضلوا محفوظين في الذاكرة، ولو سألت عن موضوعها هرد عليك عادي.")) return;
+  hiddenMsgKeys.add(key);
+  try { localStorage.setItem("museclaw-hidden-msgs", JSON.stringify([...hiddenMsgKeys].slice(-500))); } catch (e) {}
+  renderMessages(lastRenderedList);
 }
 function typingOn() {
   const box = $("#messages");
@@ -973,16 +1151,38 @@ async function sendText() {
   const text = input.value.trim();
   if (!text) return;
   input.value = ""; autoGrow();
-  if (agentMode) { startAgentJob(text); return; }
   $("#btn-send").disabled = true;
   typingOn();
   try {
-    await api("/api/chat", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ text }) });
+    // Every message goes to the agent team (no button, no mode): the
+    // team turn takes ~60 s, so this call gets a 300 s budget and no
+    // retry on timeout (a retry would re-run the whole team turn).
+    // A quote-reply rides along as reply_to so the team answers in the
+    // quoted message's context.
+    const body = { text };
+    if (replyTarget) body.reply_to = replyTarget.text;
+    const res = await api("/api/chat", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body), timeout: 300000, noRetryOnTimeout: true });
+    // A real quota exhaustion comes back as a 200 with status
+    // "quota_exceeded" — only then show the quota toast.
+    if (res && res.status === "quota_exceeded") {
+      toast("انتهت حصة النماذج المجانية اليوم — ترجع ٢:٠٠ الفجر");
+    }
+    clearReplyTarget();
   } catch (e) {
     if (e.message !== "unauthorized") {
       const d = await api("/api/messages").catch(() => null);
       if (d) renderMessages(d.messages || []);
-      toast("انتهت حصة النماذج المجانية اليوم — ترجع ٢:٠٠ الفجر");
+      // Any failure here is a transport/server error, NOT the quota:
+      // say what actually happened instead of blaming the quota.
+      // api() throws AbortError on timeout, "HTTP 502/503/504" when the
+      // server is down, or the network error otherwise.
+      if (e.name === "AbortError") {
+        toast("انتهت مهلة الرد — جرّب تاني");
+      } else if (/^HTTP 50[234]$/.test(e.message || "")) {
+        toast("السيرفر مش متاح دلوقتي — جرّب تاني");
+      } else {
+        toast("تعذّر إرسال الرسالة — تحقق من الاتصال وجرّب تاني");
+      }
     }
   } finally {
     typingOff();
@@ -1417,8 +1617,7 @@ function bindMicButton() {
   btn.addEventListener("contextmenu", (e) => e.preventDefault());
 }
 
-/* ---------- agent mode ---------- */
-let agentMode = false;
+/* ---------- agent jobs (voice notes + steps UI) ---------- */
 let agentJobId = null;
 let agentPollTimer = null;
 const STEP_ICON = {running:"⏳", done:"✓", error:"❌", waiting:"⏸️", refused:"🚫"};
@@ -2313,6 +2512,9 @@ $("#btn-or-remove").addEventListener("click", async () => {
   loadOrKeyStatus(); loadUsage(); loadAccount(true);
 });
 $("#btn-send").addEventListener("click", sendText);
+$("#btn-clear-chat").addEventListener("click", clearChatDisplay);
+$("#btn-convs").addEventListener("click", () => { const p = $("#conv-panel"); p.classList.toggle("show"); if (p.classList.contains("show")) renderConvList(); });
+$("#btn-reply-cancel").addEventListener("click", clearReplyTarget);
 $("#input").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendText(); }
 });
@@ -2320,13 +2522,6 @@ $("#input").addEventListener("input", autoGrow);
 $("#btn-attach").addEventListener("click", () => $("#file-input").click());
 bindMicButton();
 bindRecReview();
-$("#agent-mode").addEventListener("change", (e) => {
-  agentMode = e.target.checked;
-  $("#agent-hint").textContent = agentMode
-    ? "وضع الوكيل — بينفذ مهام بالأدوات وبيوريك خطواته"
-    : "شات عادي — فعّل وضع الوكيل عشان ينفذ مهام بالأدوات";
-  $("#input").placeholder = agentMode ? "اطلب مهمة من الوكيل…" : "اكتب رسالة…";
-});
 $("#file-input").addEventListener("change", async (e) => {
   const file = e.target.files[0];
   e.target.value = "";
@@ -2334,11 +2529,6 @@ $("#file-input").addEventListener("change", async (e) => {
   try {
     const d = await uploadFile(file, "");
     toast("تم إرسال " + file.name);
-    if (agentMode && d && d.file && d.file.id) {
-      const t = $("#input").value.trim() || "حلّل الملف المرفق ده";
-      $("#input").value = ""; autoGrow();
-      startAgentJob(t, d.file.id);
-    }
     loadMessages();
   }
   catch (err) { toast("تعذّر رفع الملف: " + err.message); }
@@ -2419,7 +2609,9 @@ function boot() {
   const savedKey = localStorage.getItem(OR_KEY_LS);
   if (savedKey) $("#or-key-input").value = savedKey;
   loadOrKeyStatus();
-  setInterval(() => { if ($("#view-chat").classList.contains("active")) loadMessages(); }, 10000);
+  // Max-speed mode (user order 2026-12-03): 5 s poll so replies that
+  // arrive while the chat is open show up sooner; data use is allowed.
+  setInterval(() => { if ($("#view-chat").classList.contains("active")) loadMessages(); }, 5000);
   setInterval(loadUsage, 30000);
   setInterval(() => { if ($("#view-control").classList.contains("active")) loadStatus(); }, 30000);
   setInterval(() => { if ($("#view-control").classList.contains("active")) loadLogs(); }, 30000);

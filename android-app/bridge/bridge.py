@@ -1027,13 +1027,77 @@ def proxy_chat(model: str, messages: list):
         return 0, f"{type(exc).__name__}: {exc}"
 
 
-def do_chat(user_text: str):
+GATEWAY_TEAM_TIMEOUT = 200  # seconds; CLI agent turn measured ~58 s (2026-12-02)
+
+
+# Chat idempotency (2026-12-03): the app retries /api/chat when a team
+# turn is slow (turns take 33-99 s; the app's read times out first), and
+# every retry stored another copy of the user message and ran another
+# full team turn, so one message produced several stacked replies.
+# Identical (text, reply_to) requests share one turn: a retry waits for
+# the in-flight turn and gets the same reply back, and a retry arriving
+# within 120 s after a turn finished gets the cached reply instead of a
+# new turn. Failures are never cached. Bounded: at most 50 cached
+# entries, each living 120 s.
+_CHAT_DEDUP_TTL_S = 120
+_CHAT_DEDUP_MAX_ENTRIES = 50
+_chat_dedup_lock = threading.Lock()
+_chat_inflight = {}  # key -> {"event": threading.Event}
+_chat_recent = {}  # key -> {"at": float, "result": dict, "message": dict|None, "stored": bool}
+
+
+def _chat_dedup_key(text, reply_to):
+    return hashlib.sha256((text + "\n" + (reply_to or "")).encode("utf-8")).hexdigest()
+
+
+def _chat_dedup_prune(now):
+    for k in [k for k, v in _chat_recent.items() if now - v["at"] > _CHAT_DEDUP_TTL_S]:
+        del _chat_recent[k]
+    while len(_chat_recent) > _CHAT_DEDUP_MAX_ENTRIES:
+        oldest = min(_chat_recent, key=lambda k: _chat_recent[k]["at"])
+        del _chat_recent[oldest]
+
+
+def _chat_dry_run_message(result):
+    return {"id": "dry-run",
+            "ts": now_utc().isoformat().replace("+00:00", "Z"),
+            "role": "assistant", "kind": "text",
+            "text": result["reply"], "model": result["model"]}
+
+
+def gateway_team_chat(user_text: str) -> str:
+    """Ask the gateway agent team (main + specialists) via the CLI.
+    Returns the team's reply text, or "" on failure/timeout.
+    The gateway HTTP agent endpoint hangs on real questions (proven
+    2026-12-02: no answer in 115 s); the CLI path answers in ~60 s."""
+    rc, out, _err = run(
+        _openclaw_cli("agent", "--agent", "main", "-m", user_text, "--timeout", "180"),
+        timeout=GATEWAY_TEAM_TIMEOUT,
+    )
+    if rc != 0:
+        return ""
+    return (out or "").strip()
+
+
+def do_chat(user_text: str, reply_to: str | None = None):
     """Auto-switch chain: the current primary FIRST (free or paid), then
     every free model (least-used-first), then every paid model. A paid
     model is only TRIED — with $0 paid balance it 402s and the chain
     moves on; nothing is ever bought or topped up.
     Returns a result dict (never raises); on success "model" is the model
     that actually answered, and "detail" says what was tried."""
+    # Team first (2026-12-02): every chat message goes to the gateway
+    # agent team (main delegates to specialists) — no button, no mode.
+    # The direct proxy chain below is only the fallback when the team
+    # path fails or times out. A quote-reply carries its quoted message
+    # as context so the team answers about the quoted message, not just
+    # the latest one.
+    team_text = (
+        f"رداً على رسالة: \"{reply_to}\"\n{user_text}" if reply_to else user_text
+    )
+    team_reply = gateway_team_chat(team_text)
+    if team_reply:
+        return {"status": "ok", "reply": team_reply, "model": "gateway/main", "detail": "team"}
     state = openrouter_state()
     key = state.get("key") or {}
     remaining = key.get("freeDailyRemaining")
@@ -1055,7 +1119,10 @@ def do_chat(user_text: str):
     for msg in history[-10:]:
         if msg.get("kind") == "text":
             who = "محمد:" if msg.get("role") == "user" else "Muse-Claw:"
-            context_lines.append(f"{who} {msg.get('text', '')}")
+            line = f"{who} {msg.get('text', '')}"
+            if msg.get("reply_to"):
+                line += f" (رداً على: \"{msg['reply_to']}\")"
+            context_lines.append(line)
         elif msg.get("kind") == "file":
             who = "محمد:" if msg.get("role") == "user" else "Muse-Claw:"
             context_lines.append(f"{who} [ملف مرفق: {msg.get('file', {}).get('name', '')}]")
@@ -3301,7 +3368,7 @@ def save_messages(messages: list) -> None:
 
 
 def add_message(role: str, kind: str, text: str = "", file_meta: dict | None = None,
-                model: str | None = None) -> dict:
+                model: str | None = None, reply_to: str | None = None) -> dict:
     messages = load_messages()
     msg = {
         "id": hashlib.sha256(f"{time.time()}-{secrets.token_hex(8)}".encode()).hexdigest()[:16],
@@ -3314,6 +3381,8 @@ def add_message(role: str, kind: str, text: str = "", file_meta: dict | None = N
         msg["file"] = file_meta
     if model:
         msg["model"] = model
+    if reply_to:
+        msg["reply_to"] = reply_to
     messages.append(msg)
     save_messages(messages[-500:])
     return msg
@@ -4220,21 +4289,85 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "error": "empty-text"}, status=400)
                 return
             text = str(payload["text"]).strip()
+            # Quote-reply (2026-12-02): the quoted message's text rides
+            # along so the agent answers in the quoted context. Stored on
+            # the user message (displayed as a quote block); never deletes
+            # or alters any stored message or memory.
+            reply_to = str(payload.get("reply_to") or "").strip()[:500] or None
             # dry_run (gate isolation, 2026-12-01): verify the endpoint
             # end to end (auth, quota honesty, response shape) WITHOUT
             # writing anything to the live chat — gate traffic must never
             # appear in Mohamed's history again.
             dry_run = bool(payload.get("dry_run"))
-            if not dry_run:
-                add_message("user", "text", text=text)
-            result = do_chat(text)
+            # Idempotency (2026-12-03): identical (text, reply_to) shares
+            # one turn — a retry joins the in-flight turn or reuses the
+            # reply cached within the last 120 s, so it never stores a
+            # second user message and never runs a second turn.
+            key = _chat_dedup_key(text, reply_to)
+            result = None
+            msg = None
+            user_stored = False
+            for _attempt in range(3):
+                with _chat_dedup_lock:
+                    _chat_dedup_prune(time.time())
+                    recent = _chat_recent.get(key)
+                    if recent and recent["result"]["status"] == "ok":
+                        result = recent["result"]
+                        if dry_run:
+                            msg = _chat_dry_run_message(result)
+                        elif recent.get("stored"):
+                            msg = recent["message"]
+                        else:
+                            msg = None  # reuse the text; store messages fresh below
+                        break
+                    entry = _chat_inflight.get(key)
+                    if entry is None:
+                        entry = {"event": threading.Event()}
+                        _chat_inflight[key] = entry
+                        owner = True
+                    else:
+                        owner = False
+                if result is not None:
+                    break
+                if not owner:
+                    entry["event"].wait(timeout=GATEWAY_TEAM_TIMEOUT + 30)
+                    continue
+                # Owner: run the one turn for this message.
+                if not dry_run:
+                    add_message("user", "text", text=text, reply_to=reply_to)
+                    user_stored = True
+                result = do_chat(text, reply_to=reply_to)
+                if result["status"] == "ok":
+                    if dry_run:
+                        msg = _chat_dry_run_message(result)
+                    else:
+                        msg = add_message("assistant", "text", text=result["reply"], model=result["model"])
+                with _chat_dedup_lock:
+                    if result["status"] == "ok":
+                        _chat_recent[key] = {"at": time.time(), "result": result,
+                                             "message": msg, "stored": not dry_run}
+                    _chat_inflight.pop(key, None)
+                    entry["event"].set()
+                break
+            if result is None:
+                # Safety net: every join timed out without a result.
+                if not dry_run:
+                    add_message("user", "text", text=text, reply_to=reply_to)
+                    user_stored = True
+                result = do_chat(text, reply_to=reply_to)
+                if result["status"] == "ok":
+                    if dry_run:
+                        msg = _chat_dry_run_message(result)
+                    else:
+                        msg = add_message("assistant", "text", text=result["reply"], model=result["model"])
+                    with _chat_dedup_lock:
+                        _chat_recent[key] = {"at": time.time(), "result": result,
+                                             "message": msg, "stored": not dry_run}
             if result["status"] == "ok":
-                if dry_run:
-                    msg = {"id": "dry-run",
-                           "ts": now_utc().isoformat().replace("+00:00", "Z"),
-                           "role": "assistant", "kind": "text",
-                           "text": result["reply"], "model": result["model"]}
-                else:
+                if not dry_run and msg is None:
+                    # Reused a dry-run turn's text: persist both messages now.
+                    if not user_stored:
+                        add_message("user", "text", text=text, reply_to=reply_to)
                     msg = add_message("assistant", "text", text=result["reply"], model=result["model"])
                 self._send_json({"ok": True, "message": msg, "model": result["model"]})
             else:
