@@ -1,0 +1,12 @@
+{
+  "tunnel_id": "c2ff8052-9c99-4b16-a837-5cc1c8b08f67",
+  "tunnel_address": "c2ff8052-9c99-4b16-a837-5cc1c8b08f67.cfargotunnel.com",
+  "tunnel_name": "museclaw",
+  "bridge": "http://127.0.0.1:18791",
+  "status": "blocked",
+  "blocked_reason": "cloudflared edge discovery needs the SRV record _v2-origintunneld._tcp.argotunnel.com; the sandbox DNS resolver refuses all SRV queries and all other UDP DNS from this VM is blocked, so the connector cannot reach the Cloudflare edge from here",
+  "last_start": "2026-12-04T04:49:12Z",
+  "last_exit": "1",
+  "last_error": "Initiating shutdown error=\"Could not lookup srv records on _v2-origintunneld._tcp.argotunnel.com: lookup _v2-origintunneld._tcp.argotunnel.com on [fd8b:4f84:7d32:99::1]:53: server misbehaving\"",
+  "updated_at": "2026-12-04T04:49:14Z"
+}

@@ -1,0 +1,18 @@
+2026-11-30 15:59:34 UTC push v1.0.9 started
+2026-11-30 15:59:34 UTC android-app/bridge/ui.html: secret-scan clean (91805 chars)
+2026-11-30 15:59:37 UTC android-app/bridge/ui.html: current SHA = bbb37811ba8c16a1019ecc7cca95a096e0faeed6
+2026-11-30 15:59:49 UTC android-app/bridge/ui.html: push rc=0 out={"ok":true,"result":{"content":[{"text":"{\"content\":{\"name\":\"ui.html\",\"path\":\"android-app/bridge/ui.html\",\"sha\":\"cf8dc773697ab719aa204e99cd1935fbc829c1ea\",\"size\":98383,\"html_url\":\"https://github.com/MohamedAhmedMohamedAa1997/Openclaw.ai-az/blob/main/android-app/bridge/ui.html\"},\ err=
+2026-11-30 15:59:53 UTC android-app/bridge/ui.html: verified SHA after push = cf8dc773697ab719aa204e99cd1935fbc829c1ea
+2026-11-30 15:59:53 UTC android-app/bridge/bridge.py: secret-scan clean (91828 chars)
+2026-11-30 15:59:56 UTC android-app/bridge/bridge.py: current SHA = (not in repo — create)
+2026-11-30 16:00:09 UTC android-app/bridge/bridge.py: push rc=0 out={"ok":true,"result":{"content":[{"text":"{\"content\":{\"name\":\"bridge.py\",\"path\":\"android-app/bridge/bridge.py\",\"sha\":\"f0a06f9c66894b3b9156e9bda6201915db354074\",\"size\":92198,\"html_url\":\"https://github.com/MohamedAhmedMohamedAa1997/Openclaw.ai-az/blob/main/android-app/bridge/bridge.p err=
+2026-11-30 16:00:14 UTC android-app/bridge/bridge.py: verified SHA after push = f0a06f9c66894b3b9156e9bda6201915db354074
+2026-11-30 16:00:14 UTC android-app/apk/build_manual.py: secret-scan clean (9437 chars)
+2026-11-30 16:00:17 UTC android-app/apk/build_manual.py: current SHA = 1b3ecd7c03a046be70751bac17c38f71d4f4076a
+2026-11-30 16:00:28 UTC android-app/apk/build_manual.py: push rc=0 out={"ok":true,"result":{"content":[{"text":"{\"content\":{\"name\":\"build_manual.py\",\"path\":\"android-app/apk/build_manual.py\",\"sha\":\"8bb004280d7e56c978c56628dd94c0e67cbce5b3\",\"size\":9443,\"html_url\":\"https://github.com/MohamedAhmedMohamedAa1997/Openclaw.ai-az/blob/main/android-app/apk/bui err=
+2026-11-30 16:00:33 UTC android-app/apk/build_manual.py: verified SHA after push = 8bb004280d7e56c978c56628dd94c0e67cbce5b3
+2026-11-30 16:00:33 UTC android-app/launch_gate.sh: secret-scan clean (11309 chars)
+2026-11-30 16:00:35 UTC android-app/launch_gate.sh: current SHA = 08fbeb72e3eebee52257504f470263f12d90894d
+2026-11-30 16:00:45 UTC android-app/launch_gate.sh: push rc=0 out={"ok":true,"result":{"content":[{"text":"{\"content\":{\"name\":\"launch_gate.sh\",\"path\":\"android-app/launch_gate.sh\",\"sha\":\"86963617ae7ce579fbda1d7b0f05adddf48df1bb\",\"size\":11420,\"html_url\":\"https://github.com/MohamedAhmedMohamedAa1997/Openclaw.ai-az/blob/main/android-app/launch_gate. err=
+2026-11-30 16:00:49 UTC android-app/launch_gate.sh: verified SHA after push = 86963617ae7ce579fbda1d7b0f05adddf48df1bb
+2026-11-30 16:00:49 UTC push v1.0.9 DONE — all files pushed and verified

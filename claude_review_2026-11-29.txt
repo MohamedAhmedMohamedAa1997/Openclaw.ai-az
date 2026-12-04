@@ -1,0 +1,57 @@
+# Claude review of MainActivity.kt (v1.0.2) — 2026-11-29 23:10 EET
+Source: claude.ai chat "WebView wrapper crash and tunnel fixes" (Sonnet 5.5). Account already signed in (free plan, no new account, no Google/Gmail, no payment). File attached and reviewed with real line numbers.
+IMPORTANT: Claude reviewed the PRE-health-check version of the file (line numbers below refer to that version). Apply to the CURRENT file (with the launch-time health check + swipeRefresh fix), adapting line numbers.
+
+## 1. Remaining launch-crash paths
+- L125-128: setContentView(buildFallbackView()) inside the catch is NOT guarded. If the first setContentView failed because of the theme (not Theme.AppCompat, or splash theme never swapped to post-splash theme), the fallback fails the same way -> uncaught crash. Check manifest theme parent + postSplashScreenTheme.
+- L119 -> L127: installSplashScreen() failures are swallowed, but a never-swapped splash theme throws the AppCompat theme exception at L125, then L127 crashes.
+- L131-136: findViewById unguarded. Typed nullable var assignment inserts a cast, so a wrong view type (e.g. error_view is not a LinearLayout) throws ClassCastException on launch.
+- NO onRenderProcessGone override (L222): if the WebView renderer dies or is OOM-killed, Android kills the WHOLE app. "Most likely remaining instant close source on a device where you have no logcat."
+- Not visible to Claude, worth checking: INTERNET permission, FileProvider declaration, BuildConfig.BRIDGE_* fields exist (AGP 8 needs buildFeatures { buildConfig = true }).
+- Already correct: lazy permissions, deferred first load (L190), Throwable catch in interceptor (L234).
+
+## 2. Is the Serveo fix correct? Partly right but fragile.
+- DOCUMENTED FIX: Serveo docs say the warning can be bypassed for automated access by sending request header `serveo-skip-browser-warning: true`, and paid HTTP tunnels never show it. The code does NOT send that header. It strips Sec-*/Upgrade-Insecure-Requests/Accept while still forwarding the Chrome User-Agent — might work today, cannot confirm from documentation. ADD THE REAL HEADER.
+- Only covers intercepted requests: if the interceptor returns null (host mismatch, non-GET, any exception), WebView makes its own browser-style request and the warning comes back. POST/fetch from the UI always take that path.
+- SILENT NULL: WebResourceResponse throws IllegalArgumentException for 3xx statuses (and anything outside 100-299 / 400-599). fetchWithAuth can return 3xx (e.g. http<->https redirect HttpURLConnection will not follow), so L455 throws and the catch turns it into an unauthenticated browser load. "Cause 1 of the warning coming back."
+- JS fallback detection strings (L265): checks 'Serveo - Warning' / 'Serveo Browser Warning', but the real page is "Browser Warning – Continue to Site" — fallback may never fire.
+- form.submit() (L267) omits the submit button's name/value — may not behave like a click.
+- Counter never resets (L86, L260, L270): after 3 submits per process lifetime the fallback is permanently off, and the URL rotates every ~12 min.
+- Cookies lost both ways: interceptor does not send Cookie, WebView does not store Set-Cookie from intercepted responses. Any cookie-based "I clicked Continue" state is never kept.
+
+## 3. Is the 5xx auto-retry correct? Mostly yes.
+- 60x5s = 5 min, bounded, counter resets at L276, 4xx straight to error screen (L306). Reload goes through the interceptor. Intercepted 502s should surface via onReceivedHttpError (add a log line to confirm).
+- Pending runnables stack: scheduleAutoRetry does not cancel an existing runnable before posting a new one; L155 only removes the latest.
+- reload() is the WRONG call for retries: after a failed first load there may be no good entry to reload, and with a rotating URL the page URL can be stale. Use loadUrl(BuildConfig.BRIDGE_URL). A rotating URL baked into BuildConfig can never recover by retrying; only the Cloudflare named tunnel fixes that.
+- Cloudflare tunnel-down codes (502/504/530) are >=500, so they retry correctly.
+
+## 4. Other pitfalls
+- Redirects + token leak (L414): instanceFollowRedirects=true re-sends the Bearer token to whatever host the server redirects to, and WebView never learns the final URL, so relative URLs/routing break.
+- Forwarded response headers (L451-453): stale Content-Length after seed injection can truncate HTML; Content-Encoding/Transfer-Encoding must not be forwarded; only the first value of multi-valued headers is kept (extra Set-Cookie lines dropped).
+- Everything buffered (L440): readBytes() on every GET breaks SSE/streaming, Range/media requests, large files. Only HTML needs buffering.
+- Seed injection (L445-447): only matches a bare <head>; otherwise prepends the script before <!DOCTYPE> (quirks mode); assumes UTF-8; ignores CSP headers blocking inline scripts; builds JS by string concatenation (a ' in the token breaks it).
+- Reason phrase (L455): hard-coded "OK", even for 502.
+- Download token leak (L375): Bearer attached to ANY download URL, not just own host. blob:/data: URLs cannot be downloaded this way either.
+- File chooser cancel (L102): cancelling returns the empty camera file URI instead of null -> a cancel uploads an empty file. L320 blocks the picker until CAMERA + media permissions granted, though ACTION_GET_CONTENT needs none.
+- restoreState (L195): returns null on failure rather than throwing -> blank page after recreation.
+- IME insets (L141): edge-to-edge only applies system-bar insets, so the keyboard covers web input.
+- Minor: allowFileAccess=true unnecessary (L210); no WebView.destroy() in onDestroy; JS probe runs on every page.
+
+## 5. Will it open directly over the Cloudflare tunnel? Probably yes, if:
+- BRIDGE_URL is the final https URL and BRIDGE_HOST exactly equals the host. The L230 check is case-sensitive and fails if the host includes a port.
+- No Cloudflare Access login or bot challenge in front of it. Stripping Sec-* while forwarding a Chrome User-Agent from HttpURLConnection looks like a bot to Cloudflare Bot Fight Mode. A redirect to an Access login would also be followed and could receive the token.
+- The tunnel is up. 502/504/530 are retried; a 403 challenge page is not.
+- Recommendation: drop the header stripping, send the documented Serveo header instead (harmless on Cloudflare).
+
+## 6. Ranked fixes (with code — see full text in the handoff)
+1. Renderer crash handler: onRenderProcessGone inside WebViewClient (import android.webkit.RenderProcessGoneDetail): destroy view, webView=null, showError(), return true. Retry button already calls recreate() when webView is null.
+2. Guard the fallback + view lookups: nested try/catch around buildFallbackView() (finish() if it also fails); findViewById<View>(...) as? casts for all views.
+3. REWRITE fetchWithAuth (imports org.json.JSONObject + java.nio.charset.Charset): adds serveo-skip-browser-warning:true header, follows ONLY same-host redirects (max 5 hops), round-trips cookies via CookieManager, never throws on 3xx, injects the seed safely with JSONObject.quote, streams non-HTML (no buffering), drops hop-by-hop headers, uses real responseMessage as reason. Keeps Accept intact (SSE/JSON work). If the Serveo header is not enough, re-add Sec-* stripping.
+4. Host comparison: `if (!BuildConfig.BRIDGE_HOST.equals(url.host, ignoreCase = true)) return null`.
+5. Serveo JS fallback: replace script with case-insensitive regex test for serveo + (browser warning|continue to site); click button/input[type=submit] first, else form.submit(); reset counter to 0 when result is "no". Delete the whole block once on Cloudflare.
+6. Retry hardening: in scheduleAutoRetry remove any existing runnable before posting; in the runnable AND the Retry button use loadUrl(BuildConfig.BRIDGE_URL) instead of reload().
+7. restoreState: `val restored = try { wv.restoreState(savedInstanceState) } catch (_: Throwable) { null }; if (restored == null) wv.loadUrl(BuildConfig.BRIDGE_URL)`.
+8. File chooser cancel: `result.resultCode != RESULT_OK -> null`.
+9. Keyboard insets: `insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime())`; on API 26-29 also android:windowSoftInputMode="adjustResize".
+10. Download token leak: only add Authorization if `BuildConfig.BRIDGE_HOST.equals(Uri.parse(url).host, true)`.
+11. Minor: allowFileAccess=false, webView?.destroy() in onDestroy, WebView.setWebContentsDebuggingEnabled(true) for debug builds only (chrome://inspect).
