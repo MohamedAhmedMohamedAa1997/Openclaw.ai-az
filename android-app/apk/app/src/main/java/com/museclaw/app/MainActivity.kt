@@ -9,16 +9,24 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.media.MediaRecorder
 import android.net.Uri
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.PowerManager
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.DownloadListener
 import android.webkit.JavascriptInterface
@@ -34,6 +42,9 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
+import android.widget.EditText
+import android.widget.ProgressBar
+import android.widget.Switch
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -47,7 +58,10 @@ import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+import com.google.android.material.bottomsheet.BottomSheetDialog
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -133,6 +147,37 @@ class MainActivity : AppCompatActivity() {
     // failure can never crash the app (launch-crash hardening).
     private var perfWakeLock: PowerManager.WakeLock? = null
     private var perfWifiLock: WifiManager.WifiLock? = null
+    // v1.3.9: OpenClaw client — top linear loading indicator.
+    private var loadingProgress: ProgressBar? = null
+    // v1.3.9: server settings bottom sheet (BottomSheetDialog, dark
+    // modern design, rounded top corners). Replaces the AlertDialog.
+    private var settingsSheet: BottomSheetDialog? = null
+    // v1.3.9: network monitor — hides error_view + auto-reconnects
+    // when the internet returns.
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    // v1.3.9: biometric lock — true once the user authenticated this
+    // launch (so onResume does not re-prompt).
+    private var biometricAuthDone = false
+    private var biometricPromptShown = false
+    // v1.3.9: live voice call — true while a mic-permission request
+    // is pending for the call button (granted -> start the call).
+    private var pendingCallStart = false
+    private val callMicPermissionLauncher: ActivityResultLauncher<String> =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (!pendingCallStart) return@registerForActivityResult
+            pendingCallStart = false
+            if (granted) {
+                try { startVoiceCall() } catch (_: Throwable) { }
+            } else {
+                try {
+                    Toast.makeText(
+                        this,
+                        getString(R.string.call_error_mic),
+                        Toast.LENGTH_LONG
+                    ).show()
+                } catch (_: Throwable) { }
+            }
+        }
     // Runtime bridge address (v1.0.5): resolved from the public GitHub
     // pointer at launch, never baked — the serveo tunnel URL rotates
     // every ~12 min. v1.0.6 (V2): the address is ONE @Volatile
@@ -350,6 +395,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startNativeRecording() {
+        // v1.3.9: light haptic when voice recording starts.
+        try { webView?.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) } catch (_: Throwable) { }
         // Stale recording from a page reload / lost race — never leak the mic.
         stopNativeRecorderSilently()
         try {
@@ -432,6 +479,7 @@ class MainActivity : AppCompatActivity() {
             errorTitle = findViewById<View>(R.id.error_title) as? TextView
             errorSubtitle = findViewById<View>(R.id.error_subtitle) as? TextView
             serverStatus = findViewById<View>(R.id.server_status) as? TextView
+            loadingProgress = findViewById<View>(R.id.loading_progress) as? ProgressBar
         } catch (_: Throwable) { }
         val retryButton: Button? = try { findViewById<View>(R.id.retry_button) as? Button } catch (_: Throwable) { null }
 
@@ -449,6 +497,7 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Throwable) { }
 
         retryButton?.setOnClickListener {
+            try { it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY) } catch (_: Throwable) { }
             val wv = webView
             if (wv == null) {
                 recreate()
@@ -466,6 +515,33 @@ class MainActivity : AppCompatActivity() {
             startServerHealthCheck(null)
         }
 
+        // v1.3.9: long-press the retry button opens the server settings
+        // bottom sheet (same as tapping the status strip).
+        retryButton?.setOnLongClickListener {
+            try { it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY) } catch (_: Throwable) { }
+            showServerSettingsSheet()
+            true
+        }
+
+        // v1.3.9: tapping the status strip opens the server settings
+        // bottom sheet. Light haptic on the tap.
+        serverStatus?.setOnClickListener {
+            try { it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY) } catch (_: Throwable) { }
+            showServerSettingsSheet()
+        }
+
+        // v1.3.9: floating call pill button — REAL live voice call.
+        // The click runs the real pre-flight: saved server URL +
+        // token, RECORD_AUDIO permission (requested on the spot if
+        // missing), and a live /healthz reachability check. A dead
+        // server shows a real error and NEVER opens a fake call screen.
+        try {
+            findViewById<View>(R.id.call_button)?.setOnClickListener {
+                try { it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY) } catch (_: Throwable) { }
+                try { startVoiceCall() } catch (_: Throwable) { }
+            }
+        } catch (_: Throwable) { }
+
         try {
             swipeRefresh?.setColorSchemeColors(Color.parseColor("#008069"))
             swipeRefresh?.setOnRefreshListener { try { webView?.reload() } catch (_: Throwable) { } }
@@ -480,7 +556,9 @@ class MainActivity : AppCompatActivity() {
 
         try {
             WindowCompat.setDecorFitsSystemWindows(window, false)
-            window.statusBarColor = Color.parseColor("#008069")
+            // v1.3.9: Muse AI look & feel — unify the Status Bar and the
+            // Navigation Bar with the brand_dark background.
+            window.statusBarColor = Color.parseColor("#111B21")
             window.navigationBarColor = Color.parseColor("#111B21")
         } catch (_: Throwable) { }
 
@@ -498,7 +576,21 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        // Step 3: launch-time server health check. The phone app CANNOT
+        // v1.3.9: Muse AI look & feel — the WebView stays hidden behind
+        // the dark background until the first paint (onPageCommitVisible
+        // fades it in), so there is never a white flash on launch.
+        try {
+            wv.visibility = View.INVISIBLE
+            wv.alpha = 0f
+        } catch (_: Throwable) { }
+
+        // v1.3.9: network monitor — hides error_view + auto-reconnects
+        // when the internet returns.
+        try { registerNetworkCallback() } catch (_: Throwable) { }
+
+        // Step 3: launch gate — biometric lock first (if enabled), then
+        // share/shortcut intents, the settings sheet on first run, and
+        // the launch-time server health check. The phone app CANNOT
         // start the server (it runs on the cloud VM; the watchdogs restart
         // it server-side) — so on every launch the app VERIFIES the server
         // is up through the tunnel (healthz) and shows the live state in
@@ -507,12 +599,7 @@ class MainActivity : AppCompatActivity() {
         // screen. The check runs on a background thread and can never crash
         // the app or leave it blank: any failure degrades to loading the
         // page anyway (its own auto-retry / retry screen takes over).
-        startServerHealthCheck(savedInstanceState)
-
-        // v1.3.3: schedule the background reply check (AlarmManager,
-        // every 15 min, inexact). Guarded: a scheduling failure must
-        // never affect launch.
-        try { MessageCheckReceiver.schedule(this) } catch (_: Throwable) { }
+        beginLaunch(savedInstanceState)
     }
 
     // v1.3.3: foreground tracking for the reply notifications + mark
@@ -524,13 +611,304 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         try { isInForeground = true } catch (_: Throwable) { }
         acquirePerfLocks()
+        // v1.3.9: connection stability — keep the screen on while the
+        // app is in the foreground so the WebSocket never drops from a
+        // screen sleep during a page load or a chat interaction.
+        try { window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) } catch (_: Throwable) { }
         markLatestAssistantSeen()
     }
 
     override fun onPause() {
         try { isInForeground = false } catch (_: Throwable) { }
         releasePerfLocks()
+        try { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) } catch (_: Throwable) { }
         super.onPause()
+    }
+
+    // ---- v1.3.9: OpenClaw client — launch gate, settings sheet,
+    // biometric lock, network monitor, share target. ----
+
+    private fun prefs() = getSharedPreferences("museclaw", MODE_PRIVATE)
+
+    private fun userServerUrl(): String? {
+        return try { prefs().getString("user_server_url", null)?.trim()?.takeIf { it.isNotEmpty() } } catch (_: Throwable) { null }
+    }
+
+    private fun userAuthToken(): String? {
+        return try { prefs().getString("user_auth_token", null)?.trim()?.takeIf { it.isNotEmpty() } } catch (_: Throwable) { null }
+    }
+
+    private fun isBiometricLockEnabled(): Boolean {
+        return try { prefs().getBoolean("biometric_lock", false) } catch (_: Throwable) { false }
+    }
+
+    // Launch gate: biometric lock first (if enabled), then the rest of
+    // the launch (share/shortcut intents, settings sheet on first run,
+    // server health check, reply-check schedule).
+    private fun beginLaunch(saved: Bundle?) {
+        if (biometricAuthDone) { continueLaunch(saved); return }
+        if (!isBiometricLockEnabled()) { continueLaunch(saved); return }
+        if (biometricPromptShown) { continueLaunch(saved); return }
+        biometricPromptShown = true
+        promptBiometric(
+            onSuccess = { biometricAuthDone = true; continueLaunch(saved) },
+            onFailure = { try { finish() } catch (_: Throwable) { } }
+        )
+    }
+
+    private fun continueLaunch(saved: Bundle?) {
+        try { handleLaunchIntents() } catch (_: Throwable) { }
+        // First run (no server URL saved): open the settings sheet so
+        // the user enters the server URL + token before anything loads.
+        try {
+            if (userServerUrl().isNullOrEmpty()) {
+                showServerSettingsSheet()
+            }
+        } catch (_: Throwable) { }
+        startServerHealthCheck(saved)
+        try { MessageCheckReceiver.schedule(this) } catch (_: Throwable) { }
+    }
+
+    // Biometric lock (fingerprint/face) — protects the Gateway Token.
+    // Uses androidx.biometric (in manual_deps since v1.3.9). Every step
+    // guarded: a missing capability or a prompt failure degrades to
+    // "no lock" instead of blocking launch.
+    private fun promptBiometric(onSuccess: () -> Unit, onFailure: () -> Unit) {
+        try {
+            val mgr = BiometricManager.from(this)
+            val can = try { mgr.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) } catch (_: Throwable) { BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE }
+            if (can != BiometricManager.BIOMETRIC_SUCCESS) { onSuccess(); return }
+            val executor = ContextCompat.getMainExecutor(this)
+            val prompt = BiometricPrompt(this, executor, object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    try { onSuccess() } catch (_: Throwable) { }
+                }
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    try { onFailure() } catch (_: Throwable) { }
+                }
+                override fun onAuthenticationFailed() {
+                    // A single failed attempt does not close the app —
+                    // the prompt stays up for another try.
+                }
+            })
+            val info = BiometricPrompt.PromptInfo.Builder()
+                .setTitle(getString(R.string.app_name))
+                .setSubtitle(getString(R.string.biometric_prompt_subtitle))
+                .setNegativeButtonText(getString(R.string.cancel))
+                .build()
+            prompt.authenticate(info)
+        } catch (_: Throwable) {
+            try { onSuccess() } catch (_: Throwable) { }
+        }
+    }
+
+    // Server settings bottom sheet (BottomSheetDialog, dark modern
+    // design, rounded top corners). Reuses dialog_server_settings.xml
+    // as its content. Holds server_url, auth_token and the biometric
+    // lock toggle; everything is saved in SharedPreferences.
+    private fun showServerSettingsSheet() {
+        try {
+            if (isFinishing || isDestroyed) return
+            settingsSheet?.let { try { if (it.isShowing) it.dismiss() } catch (_: Throwable) { } }
+            val sheet = BottomSheetDialog(this)
+            val view = LayoutInflater.from(this).inflate(R.layout.dialog_server_settings, null)
+            val urlField = view.findViewById<EditText>(R.id.server_url)
+            val tokenField = view.findViewById<EditText>(R.id.auth_token)
+            val bioToggle = view.findViewById<Switch>(R.id.biometric_toggle)
+            val saveBtn = view.findViewById<Button>(R.id.btn_save)
+            val cancelBtn = view.findViewById<Button>(R.id.btn_cancel)
+            try { urlField?.setText(userServerUrl() ?: "") } catch (_: Throwable) { }
+            try { tokenField?.setText(userAuthToken() ?: "") } catch (_: Throwable) { }
+            try { bioToggle?.isChecked = isBiometricLockEnabled() } catch (_: Throwable) { }
+            saveBtn?.setOnClickListener {
+                try { it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY) } catch (_: Throwable) { }
+                try {
+                    val url = urlField?.text?.toString()?.trim().orEmpty()
+                    val tok = tokenField?.text?.toString()?.trim().orEmpty()
+                    val bio = bioToggle?.isChecked == true
+                    prefs().edit()
+                        .putString("user_server_url", url)
+                        .putString("user_auth_token", tok)
+                        .putBoolean("biometric_lock", bio)
+                        .apply()
+                    try { sheet.dismiss() } catch (_: Throwable) { }
+                    settingsSheet = null
+                    // A changed server URL takes effect on the next load:
+                    // re-resolve + reload so the new server is used now.
+                    try {
+                        if (url.isNotEmpty()) {
+                            val host = try { java.net.URL(url).host } catch (_: Throwable) { null }
+                            if (host != null) {
+                                setBridgeInfo(url.trimEnd('/'), host)
+                                pageLoaded = false
+                                serverHealthy = false
+                                loadFirstPage(null)
+                            }
+                        }
+                    } catch (_: Throwable) { }
+                } catch (_: Throwable) { try { sheet.dismiss() } catch (_: Throwable) { } }
+            }
+            cancelBtn?.setOnClickListener {
+                try { it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY) } catch (_: Throwable) { }
+                try { sheet.dismiss() } catch (_: Throwable) { }
+            }
+            sheet.setContentView(view)
+            // Rounded top corners + dark background: the dialog window
+            // itself is transparent so the sheet background drawable
+            // (bottom_sheet_bg) shows through.
+            try { sheet.window?.setBackgroundDrawableResource(android.R.color.transparent) } catch (_: Throwable) { }
+            sheet.setOnDismissListener { settingsSheet = null }
+            settingsSheet = sheet
+            sheet.show()
+        } catch (_: Throwable) { }
+    }
+
+    // v1.3.9: live voice call — real pre-flight before the call
+    // screen ever opens. (1) Resolve the server URL: the user-saved
+    // URL from the settings sheet first, else the pointer-resolved
+    // bridge URL. (2) Resolve the token the same way (user token,
+    // else the baked bridge token). (3) RECORD_AUDIO must be
+    // granted — if not, request it now and continue on grant.
+    // (4) A live /healthz reachability check on a background thread:
+    // a dead server shows a REAL error toast and the call screen is
+    // never opened. No fake call screen, ever.
+    private fun startVoiceCall() {
+        val url = userServerUrl() ?: bridgeUrl
+        val tok = userAuthToken() ?: try { BuildConfig.BRIDGE_TOKEN } catch (_: Throwable) { "" }
+        if (url.isNullOrEmpty() || tok.isNullOrEmpty()) {
+            try {
+                Toast.makeText(this, getString(R.string.call_error_no_server), Toast.LENGTH_LONG).show()
+            } catch (_: Throwable) { }
+            try { showServerSettingsSheet() } catch (_: Throwable) { }
+            return
+        }
+        val micGranted = try {
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+        } catch (_: Throwable) { false }
+        if (!micGranted) {
+            pendingCallStart = true
+            try { callMicPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) } catch (_: Throwable) {
+                pendingCallStart = false
+                try {
+                    Toast.makeText(this, getString(R.string.call_error_mic), Toast.LENGTH_LONG).show()
+                } catch (_: Throwable) { }
+            }
+            return
+        }
+        Thread({
+            try {
+                val ok = try {
+                    val conn = java.net.URL("${url.trimEnd('/')}/healthz")
+                        .openConnection() as java.net.HttpURLConnection
+                    try {
+                        conn.requestMethod = "GET"
+                        conn.instanceFollowRedirects = false
+                        conn.connectTimeout = 5000
+                        conn.readTimeout = 5000
+                        conn.connect()
+                        conn.responseCode == 200
+                    } finally {
+                        try { conn.disconnect() } catch (_: Throwable) { }
+                    }
+                } catch (_: Throwable) { false }
+                runOnUiThread {
+                    try {
+                        if (!ok) {
+                            Toast.makeText(
+                                this,
+                                getString(R.string.call_error_no_server),
+                                Toast.LENGTH_LONG
+                            ).show()
+                            return@runOnUiThread
+                        }
+                        val intent = Intent(this, CallActivity::class.java).apply {
+                            putExtra(VoiceCallService.EXTRA_BRIDGE_URL, url.trimEnd('/'))
+                            putExtra(VoiceCallService.EXTRA_TOKEN, tok)
+                        }
+                        try { startActivity(intent) } catch (_: Throwable) {
+                            Toast.makeText(
+                                this,
+                                getString(R.string.call_error_generic),
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    } catch (_: Throwable) { }
+                }
+            } catch (_: Throwable) {
+                runOnUiThread {
+                    try {
+                        Toast.makeText(this, getString(R.string.call_error_no_server), Toast.LENGTH_LONG).show()
+                    } catch (_: Throwable) { }
+                }
+            }
+        }, "voice-call-preflight").start()
+    }
+
+    // Network monitor — hides error_view + auto-reconnects when the
+    // internet returns. Registered once in onCreate, unregistered in
+    // onDestroy.
+    private fun registerNetworkCallback() {
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            val req = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            networkCallback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    runOnUiThread {
+                        try {
+                            if (pageLoadFailed || errorView?.visibility == View.VISIBLE) {
+                                errorView?.visibility = View.GONE
+                                pageLoadFailed = false
+                                serverHealthy = false
+                                pageLoaded = false
+                                startServerHealthCheck(null)
+                            }
+                        } catch (_: Throwable) { }
+                    }
+                }
+            }
+            cm.registerNetworkCallback(req, networkCallback!!)
+        } catch (_: Throwable) { }
+    }
+
+    // Share target (ACTION_SEND) + app-shortcut intents. Shared text is
+    // copied to the clipboard (ready to paste in the chat) with a
+    // notification; a shared file is announced (the in-app file chooser
+    // handles the actual upload).
+    private fun handleLaunchIntents() {
+        val it = intent ?: return
+        try {
+            when (it.action) {
+                "com.museclaw.app.NEW_CHAT" -> {
+                    try {
+                        webView?.clearCache(false)
+                        pageLoaded = false
+                        serverHealthy = false
+                    } catch (_: Throwable) { }
+                }
+                "com.museclaw.app.OPEN_SETTINGS" -> {
+                    showServerSettingsSheet()
+                }
+                Intent.ACTION_SEND -> {
+                    val text = it.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
+                    if (text.isNotEmpty()) {
+                        try {
+                            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("Muse-Claw", text))
+                        } catch (_: Throwable) { }
+                        try {
+                            Toast.makeText(this, getString(R.string.share_ready_to_paste), Toast.LENGTH_LONG).show()
+                        } catch (_: Throwable) { }
+                    } else if (it.getParcelableExtra<android.os.Parcelable>(Intent.EXTRA_STREAM) != null) {
+                        try {
+                            Toast.makeText(this, getString(R.string.share_file_received), Toast.LENGTH_LONG).show()
+                        } catch (_: Throwable) { }
+                    }
+                }
+            }
+        } catch (_: Throwable) { }
     }
 
     // v1.3.8: performance locks — PARTIAL_WAKE_LOCK (CPU awake, screen
@@ -562,12 +940,25 @@ class MainActivity : AppCompatActivity() {
         try { if (perfWifiLock?.isHeld == true) perfWifiLock?.release() } catch (_: Throwable) { }
     }
 
+    // v1.3.9: Muse AI look & feel — the status strip is a glowing top
+    // capsule: a rounded pill whose background + glow follow the
+    // connection state (green connected, amber retrying, grey working).
     private fun setServerStatus(text: String, colorHex: String) {
         try {
             runOnUiThread {
                 try {
-                    serverStatus?.text = text
-                    serverStatus?.setTextColor(Color.parseColor(colorHex))
+                    val tv = serverStatus ?: return@runOnUiThread
+                    tv.text = text
+                    val color = try { Color.parseColor(colorHex) } catch (_: Throwable) { Color.parseColor("#8696A0") }
+                    val bg = GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = 48f
+                        setColor(color)
+                        setStroke(2, color)
+                    }
+                    tv.background = bg
+                    tv.setTextColor(Color.WHITE)
+                    try { tv.setShadowLayer(12f, 0f, 0f, color) } catch (_: Throwable) { }
                 } catch (_: Throwable) { }
             }
         } catch (_: Throwable) { }
@@ -839,6 +1230,12 @@ class MainActivity : AppCompatActivity() {
         settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
         settings.cacheMode = WebSettings.LOAD_DEFAULT
         settings.setSupportZoom(false)
+        // v1.3.9: Muse AI look & feel — disable browser behaviors: no
+        // built-in zoom controls, no scroll bars, no over-scroll glow.
+        settings.builtInZoomControls = false
+        try { wv.isVerticalScrollBarEnabled = false } catch (_: Throwable) { }
+        try { wv.isHorizontalScrollBarEnabled = false } catch (_: Throwable) { }
+        try { wv.overScrollMode = View.OVER_SCROLL_NEVER } catch (_: Throwable) { }
         // v1.0.8: JS bridge for the pull-to-refresh guard (ui.html
         // reportScrollTop()). One boolean, no data leaves the page.
         // v1.3.3: the bridge only answers while the loaded page is on
@@ -953,7 +1350,9 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Throwable) { }
         try {
             CookieManager.getInstance().setAcceptCookie(true)
-            CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false)
+            // v1.3.9: third-party cookies ON (was false) so the OpenClaw
+            // session/cookies persist across the bridge + tunnel hosts.
+            CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
         } catch (_: Throwable) { }
 
         wv.webViewClient = object : WebViewClient() {
@@ -1011,6 +1410,20 @@ class MainActivity : AppCompatActivity() {
                     // the WebView thread kills the whole process.
                     null
                 }
+            }
+
+            // v1.3.9: Muse AI look & feel — fade the WebView in the
+            // moment the first paint commits, so there is never a white
+            // flash. (onPageFinished keeps VISIBLE as a fallback.)
+            override fun onPageCommitVisible(view: WebView?, url: String?) {
+                try { super.onPageCommitVisible(view, url) } catch (_: Throwable) { }
+                try {
+                    val wv2 = view ?: return
+                    if (wv2.visibility != View.VISIBLE || wv2.alpha < 1f) {
+                        wv2.visibility = View.VISIBLE
+                        wv2.animate().alpha(1f).setDuration(250).start()
+                    }
+                } catch (_: Throwable) { }
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
@@ -1101,6 +1514,21 @@ class MainActivity : AppCompatActivity() {
         }
 
         wv.webChromeClient = object : WebChromeClient() {
+            // v1.3.9: top linear loading indicator — shown while a page
+            // loads, hidden on completion.
+            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                try { super.onProgressChanged(view, newProgress) } catch (_: Throwable) { }
+                try {
+                    val bar = loadingProgress ?: return
+                    if (newProgress in 1..99) {
+                        if (bar.visibility != View.VISIBLE) bar.visibility = View.VISIBLE
+                        bar.progress = newProgress
+                    } else {
+                        bar.visibility = View.GONE
+                    }
+                } catch (_: Throwable) { }
+            }
+
             override fun onShowFileChooser(
                 webView: WebView?,
                 filePathCallback: ValueCallback<Array<Uri>>?,
@@ -1587,6 +2015,15 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         cancelAutoRetry()
+        try {
+            networkCallback?.let { cb ->
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                try { cm?.unregisterNetworkCallback(cb) } catch (_: Throwable) { }
+            }
+        } catch (_: Throwable) { }
+        networkCallback = null
+        try { settingsSheet?.let { if (it.isShowing) it.dismiss() } } catch (_: Throwable) { }
+        settingsSheet = null
         try { healthCheckThread?.interrupt() } catch (_: Throwable) { }
         healthCheckThread = null
         try {

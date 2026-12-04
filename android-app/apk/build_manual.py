@@ -154,10 +154,13 @@ def main():
          "-cp", cp, "-d", os.path.join(BUILD, "classes")] +
         r_java + [os.path.join(gen_pkg, "BuildConfig.java")])
 
-    # ---- 6. kotlinc: MainActivity.kt + MessageCheckReceiver.kt (v1.3.3) ----
+    # ---- 6. kotlinc: MainActivity.kt + MessageCheckReceiver.kt (v1.3.3)
+    # + VoiceCallService.kt + CallActivity.kt (v1.3.9 live voice call) ----
     run([KOTLINC,
          os.path.join(APP, "java", "com", "museclaw", "app", "MainActivity.kt"),
          os.path.join(APP, "java", "com", "museclaw", "app", "MessageCheckReceiver.kt"),
+         os.path.join(APP, "java", "com", "museclaw", "app", "VoiceCallService.kt"),
+         os.path.join(APP, "java", "com", "museclaw", "app", "CallActivity.kt"),
          "-cp", cp + ":" + os.path.join(BUILD, "classes"),
          "-jvm-target", "17",
          "-d", os.path.join(BUILD, "classes")])
