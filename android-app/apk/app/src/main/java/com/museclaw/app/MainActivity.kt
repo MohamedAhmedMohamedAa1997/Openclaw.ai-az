@@ -217,6 +217,9 @@ class MainActivity : AppCompatActivity() {
         private const val FIXED_SERVEO_HOST = "museclaw.serveousercontent.com"
         // v1.3.13: the server moved to the VPS direct URL (no tunnel).
         private const val FIXED_VPS_HOST = "77-216-195-91.nip.io"
+        // v1.3.14: the Worker door is retired too (it forwarded to the old
+        // serveo tunnel). Never reuse a cached Worker-door URL either.
+        private const val FIXED_WORKER_HOST = "museclaw-door.museclaw.workers.dev"
         // v1.3.3: foreground flag read by MessageCheckReceiver — a reply
         // notification fires only while the app is backgrounded. False
         // when the process is dead (fresh process), which is correct:
@@ -768,21 +771,29 @@ class MainActivity : AppCompatActivity() {
     // Verify an entered key LIVE against the bridge: /api/status with the
     // entered Bearer must answer 200 with ok:true. Background thread only.
     private fun verifyKeyLive(entered: String): Boolean {
-        return try {
-            val base = try { resolveBridgeUrl() } catch (_: Throwable) { null } ?: return false
-            val conn = URL("$base/api/status").openConnection() as HttpURLConnection
+        // v1.3.14: /api/status can be slow on a cold cache (channels probe),
+        // so use generous timeouts and retry once instead of failing the
+        // gate on a single slow response.
+        repeat(2) { attempt ->
             try {
-                conn.requestMethod = "GET"
-                conn.instanceFollowRedirects = false
-                conn.setRequestProperty("Authorization", "Bearer $entered")
-                conn.connectTimeout = 10_000
-                conn.readTimeout = 10_000
-                conn.connect()
-                if (conn.responseCode != 200) return false
-                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                body.contains("\"ok\": true") || body.contains("\"ok\":true")
-            } finally { try { conn.disconnect() } catch (_: Throwable) { } }
-        } catch (_: Throwable) { false }
+                val base = try { resolveBridgeUrl() } catch (_: Throwable) { null } ?: return false
+                val conn = URL("$base/api/status").openConnection() as HttpURLConnection
+                try {
+                    conn.requestMethod = "GET"
+                    conn.instanceFollowRedirects = false
+                    conn.setRequestProperty("Authorization", "Bearer $entered")
+                    conn.connectTimeout = 20_000
+                    conn.readTimeout = 30_000
+                    conn.connect()
+                    if (conn.responseCode == 200) {
+                        val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                        if (body.contains("\"ok\": true") || body.contains("\"ok\":true")) return true
+                    }
+                } finally { try { conn.disconnect() } catch (_: Throwable) { } }
+            } catch (_: Throwable) { /* retry once */ }
+            if (attempt == 0) { try { Thread.sleep(1000) } catch (_: Throwable) { } }
+        }
+        return false
     }
 
     private fun continueLaunch(saved: Bundle?) {
@@ -1212,10 +1223,11 @@ class MainActivity : AppCompatActivity() {
             if (System.currentTimeMillis() - cachedTs < 24L * 60 * 60 * 1000) {
                 val fallback = cached.trim().trimEnd('/')
                 val host = try { java.net.URL(fallback).host } catch (_: Throwable) { null }
-                // v1.3.13: the old serveo cache is stale — the server moved
-                // to the VPS direct URL. Never reuse it; fall through to
-                // the pointer (which now holds the direct URL).
-                if (host != null && !host.equals(FIXED_SERVEO_HOST, ignoreCase = true)) {
+                // v1.3.13/1.3.14: the old serveo cache and the retired
+                // Worker door are stale — the server moved to the VPS
+                // direct URL. Never reuse either; fall through to the
+                // pointer (which now holds the direct URL).
+                if (host != null && !host.equals(FIXED_SERVEO_HOST, ignoreCase = true) && !host.equals(FIXED_WORKER_HOST, ignoreCase = true)) {
                     bridgeInfo = BridgeInfo(fallback, host)
                     return fallback
                 }

@@ -55,9 +55,15 @@ OR_API = "https://openrouter.ai/api/v1"
 
 
 def surrogate() -> str:
-    from dynamic_credentials import dynamic_credential_entry
+    """Connector credential surrogate (Hatch only). Returns "" when the
+    surrogate is unavailable (e.g. on the VPS, which has no Hatch
+    egress) instead of crashing the whole state call."""
+    try:
+        from dynamic_credentials import dynamic_credential_entry
 
-    return str(dynamic_credential_entry("custom.openrouter")["surrogate"]).strip()
+        return str(dynamic_credential_entry("custom.openrouter")["surrogate"]).strip()
+    except Exception:
+        return ""
 
 
 def get_json(url: str, headers: dict | None = None, timeout: int = 40):
@@ -74,10 +80,8 @@ def fetch_models() -> list:
     except Exception:
         pass
     try:
-        return get_json(
-            OR_API + "/models",
-            {"Authorization": f"Bearer {surrogate()}"},
-        ).get("data", [])
+        # Public endpoint — no auth needed (and no surrogate on the VPS).
+        return get_json(OR_API + "/models").get("data", [])
     except Exception:
         return []
 

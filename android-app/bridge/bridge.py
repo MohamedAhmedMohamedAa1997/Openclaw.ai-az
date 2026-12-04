@@ -123,6 +123,10 @@ UPLOADS = DATA / "uploads"
 TOKEN_FILE = BASE / "token.txt"
 MESSAGES_FILE = DATA / "messages.json"
 USAGE_FILE = DATA / "usage.json"
+# The OpenRouter app key, persisted 0600 so it survives bridge restarts
+# (the secret store is write-only — the bridge cannot read it back — so
+# the bridge keeps its own copy here; never logged, never served).
+APP_KEY_FILE = DATA / "openrouter_app_key.txt"
 UI_FILE = BASE / "ui.html"
 
 OPENCLAW = HOME / "workspace" / "custom-connectors" / "custom.openclaw"
@@ -904,6 +908,33 @@ def set_app_key(value):
 def clear_app_key():
     with _lock:
         _app_key["value"] = None
+
+
+def _save_app_key_file(value: str) -> None:
+    """Persist the app key 0600 so a bridge restart keeps the usage bar."""
+    try:
+        APP_KEY_FILE.write_text(value, encoding="utf-8")
+        APP_KEY_FILE.chmod(0o600)
+    except Exception:
+        pass
+
+
+def _remove_app_key_file() -> None:
+    try:
+        APP_KEY_FILE.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def load_app_key() -> None:
+    """Load the persisted app key into memory at startup (if it is valid)."""
+    try:
+        value = APP_KEY_FILE.read_text(encoding="utf-8").strip()
+    except Exception:
+        return
+    if value.startswith("sk-or-") and 20 <= len(value) <= 300:
+        with _lock:
+            _app_key["value"] = value
 
 
 def _openclaw_cli(*args):
@@ -4636,6 +4667,7 @@ class Handler(BaseHTTPRequestHandler):
             #    so it shows the new key's quota immediately. The account
             #    card and the models catalog refresh from the new key too.
             set_app_key(key)
+            _save_app_key_file(key)
             clear_account_cache()
             refresh_models_background()
             openrouter_state(force=True)
@@ -4653,6 +4685,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/settings/openrouter-key/remove":
             removed = store_rm(OR_KEY_STORE_NAME)
             clear_app_key()
+            _remove_app_key_file()
             clear_account_cache()
             refresh_models_background()
             openrouter_state(force=True)
@@ -5003,6 +5036,9 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     UPLOADS.mkdir(parents=True, exist_ok=True)
     DATA.mkdir(parents=True, exist_ok=True)
+    # OpenRouter app key: reload the persisted copy so the usage bar
+    # (quota + balance) survives a bridge restart.
+    load_app_key()
     # Agent jobs: restore persisted jobs so a restart never loses a job
     # the app is polling; interrupted ones come back as a clear error.
     _load_jobs()
