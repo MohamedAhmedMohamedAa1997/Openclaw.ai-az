@@ -123,8 +123,8 @@ def main():
             "--auto-add-overlay",
             "--min-sdk-version", "26",
             "--target-sdk-version", "34",
-            "--version-code", "24",
-            "--version-name", "1.3.2",
+            "--version-code", "26",
+            "--version-name", "1.3.4",
             "--java", os.path.join(BUILD, "gen"),
             "-o", base_apk]
     for pkg in sorted(set(lib_packages)):
@@ -154,9 +154,10 @@ def main():
          "-cp", cp, "-d", os.path.join(BUILD, "classes")] +
         r_java + [os.path.join(gen_pkg, "BuildConfig.java")])
 
-    # ---- 6. kotlinc: MainActivity.kt ----
+    # ---- 6. kotlinc: MainActivity.kt + MessageCheckReceiver.kt (v1.3.3) ----
     run([KOTLINC,
          os.path.join(APP, "java", "com", "museclaw", "app", "MainActivity.kt"),
+         os.path.join(APP, "java", "com", "museclaw", "app", "MessageCheckReceiver.kt"),
          "-cp", cp + ":" + os.path.join(BUILD, "classes"),
          "-jvm-target", "17",
          "-d", os.path.join(BUILD, "classes")])
@@ -215,9 +216,22 @@ def main():
             if n.endswith(".dex"):
                 dex_bytes += z.read(n)
     print("dex contains POINTER_URL:", POINTER_URL.encode() in dex_bytes)
-    print("dex contains serveo tunnel host (must be False):",
+    # v1.3.3: the FIXED serveo domain is now baked ON PURPOSE as an
+    # allowlist constant (FIXED_SERVEO_HOST) — it is the standing front
+    # door, not a rotating tunnel URL. The rotating URL is still never
+    # baked: it is resolved at runtime from POINTER_URL.
+    print("dex contains fixed serveo host (expected True, allowlist):",
           b"serveousercontent.com" in dex_bytes)
     print("dex contains token bytes:", token.encode() in dex_bytes)
+    # v1.3.3: no OpenRouter key material in the app — the bridge holds
+    # the key server-side. ("openrouter" appears only in a source
+    # comment, which never reaches dex; the check below proves it.)
+    print("dex contains 'openrouter' (must be False):",
+          b"openrouter" in dex_bytes)
+    print("dex contains MessageCheckReceiver (must be True):",
+          b"MessageCheckReceiver" in dex_bytes)
+    print("dex contains POST_NOTIFICATIONS handling (must be True):",
+          b"POST_NOTIFICATIONS" in dex_bytes)
     print("BUILD OK ->", OUT_APK)
 
 

@@ -134,6 +134,7 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
 .msg .mtime{font-size:11px;color:var(--muted);text-align:end;margin-top:2px;display:flex;justify-content:flex-end;gap:4px;align-items:center}
 .msg .mtime .ticks{color:#53bdeb;font-weight:700;letter-spacing:-2px}
 .msg .model-tag{font-size:11px;color:var(--muted)}
+.msg .agent-tag{font-size:11px;color:var(--accent);font-weight:700}
 .msg .msg-del{opacity:.35;border:0;background:none;color:var(--muted);cursor:pointer;font-size:14px;line-height:1;padding:2px 4px}
 .msg:hover .msg-del,.msg-del:focus{opacity:1}
 .msg img.att{border-radius:10px;display:block;margin-bottom:4px}
@@ -150,7 +151,13 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
 .quota-card{align-self:center;background:var(--gold-bg);color:var(--gold);border-radius:12px;padding:10px 14px;font-size:13.5px;text-align:center;max-width:92%;box-shadow:var(--shadow)}
 /* composer */
 .composer{flex:none;display:flex;align-items:flex-end;gap:8px;padding:8px 10px calc(8px + env(safe-area-inset-bottom));background:var(--bg2)}
-.composer .box{flex:1;background:var(--panel);border-radius:24px;box-shadow:var(--shadow);display:flex;align-items:center;padding:4px 6px 4px 12px;gap:4px}
+.composer .box{flex:1;background:var(--panel);border-radius:24px;box-shadow:var(--shadow);display:flex;align-items:center;padding:4px 6px 4px 12px;gap:4px;position:relative}
+/* v1.3.4: @-mention picker — type @ in the composer to address a fleet agent */
+.mention-list{position:absolute;bottom:calc(100% + 6px);inset-inline-start:0;inset-inline-end:0;background:var(--panel);border:1px solid var(--border);border-radius:12px;box-shadow:var(--shadow-lg);max-height:220px;overflow-y:auto;z-index:40}
+.mention-list .mi{padding:9px 12px;cursor:pointer;font-size:14px;display:flex;gap:8px;align-items:baseline}
+.mention-list .mi.sel{background:var(--accent-soft)}
+.mention-list .mi .mid{color:var(--accent);font-weight:700;direction:ltr;unicode-bidi:plaintext}
+.mention-list .mi .mname{color:var(--muted)}
 .composer textarea{flex:1;border:0;outline:0;background:none;resize:none;max-height:120px;padding:8px 2px;line-height:1.45}
 .composer textarea::placeholder{color:var(--muted)}
 /* mic: tap-to-toggle voice notes, WhatsApp-style */
@@ -358,6 +365,7 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
       <div class="reply-bar" id="reply-bar"><span class="rq" id="reply-quote"></span><button id="btn-reply-cancel" title="إلغاء الرد" aria-label="إلغاء الرد">✕</button></div>
       <div class="composer">
         <div class="box">
+          <div class="mention-list" id="mention-list" style="display:none"></div>
           <textarea id="input" rows="1" placeholder="اكتب رسالة…"></textarea>
           <button class="attach-btn" id="btn-attach" title="إرفاق" aria-label="إرفاق">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
@@ -674,6 +682,16 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
     <button class="btn" id="gate-save">دخول</button>
   </div>
 
+  <!-- v1.3.4: server-unavailable screen with retry (shown when the bridge
+       cannot be reached at boot or a send fails with a server/network error;
+       hidden again on the next successful load) -->
+  <div class="gate" id="srv-down" style="display:none">
+    <div class="logo">📡</div>
+    <h2>السيرفر مش متاح دلوقتي</h2>
+    <p>تعذّر الوصول للسيرفر — ممكن يكون بيعيد التشغيل أو النفق واقع. دوس «حاول تاني» للفحص من جديد.</p>
+    <button class="btn" id="srv-retry">حاول تاني</button>
+  </div>
+
   <div class="toast" id="toast"></div>
 </div>
 <script>
@@ -712,6 +730,9 @@ function toast(msg) {
 }
 function showGate() { $("#gate").style.display = "flex"; }
 function hideGate() { $("#gate").style.display = "none"; }
+/* v1.3.4: server-unavailable screen (see #srv-down) */
+function showSrvDown() { const d = $("#srv-down"); if (d) d.style.display = "flex"; }
+function hideSrvDown() { const d = $("#srv-down"); if (d) d.style.display = "none"; }
 
 async function api(path, opts = {}) {
   // The tunnel (serveo free tier) intermittently drops a request — empty
@@ -1039,8 +1060,9 @@ function makeMsgEl(m, animate) {
   if (m.reply_to) inner += `<div class="quote">رداً على: ${esc(m.reply_to)}</div>`;
   if (m.text) inner += `<div class="mtext">${linkify(m.text)}</div>`;
   const ticks = m.role === "user" ? `<span class="ticks">✓✓</span>` : "";
+  const agent = (m.role !== "user" && m.agent_name) ? `<span class="agent-tag">${esc(m.agent_name)}</span>` : "";
   const model = m.model ? `<span class="model-tag">${esc(m.model.split("/").pop())}</span>` : "";
-  inner += `<div class="mtime">${model}<span>${fmtTime(m.ts)}</span>${ticks}<button class="msg-reply" title="رد على الرسالة" aria-label="رد على الرسالة">رد</button><button class="msg-del" title="مسح الرسالة نهائيًا من سجل التطبيق" aria-label="مسح الرسالة">×</button></div>`;
+  inner += `<div class="mtime">${agent}${model}<span>${fmtTime(m.ts)}</span>${ticks}<button class="msg-reply" title="رد على الرسالة" aria-label="رد على الرسالة">رد</button><button class="msg-del" title="مسح الرسالة نهائيًا من سجل التطبيق" aria-label="مسح الرسالة">×</button></div>`;
   div.innerHTML = inner;
   const repBtn = div.querySelector(".msg-reply");
   if (repBtn) repBtn.addEventListener("click", (e) => { e.stopPropagation(); setReplyTarget(m); });
@@ -1126,9 +1148,14 @@ async function loadMessages() {
   try {
     const d = await api("/api/messages");
     renderMessages(d.messages || []);
+    hideSrvDown();
     if (!firstLoadScrolled) { firstLoadScrolled = true; scrollChatToBottom(); }
   }
-  catch (e) { /* gate handles auth; transient errors stay silent */ }
+  catch (e) {
+    /* gate handles auth; a failed load with nothing rendered yet means the
+       server is unreachable at boot — show the unavailable screen. */
+    if (e && e.message !== "unauthorized" && !renderedIds.length) showSrvDown();
+  }
 }
 // Clear the shown chat for real (2026-12-03): deletes the messages from
 // the server's messages.json (POST /api/messages/clear) so they never come
@@ -1218,6 +1245,7 @@ async function sendText() {
       } else {
         toast("تعذّر إرسال الرسالة — تحقق من الاتصال وجرّب تاني");
       }
+      showSrvDown();
     }
   } finally {
     typingOff();
@@ -2551,9 +2579,27 @@ $("#btn-clear-chat").addEventListener("click", clearChatDisplay);
 $("#btn-convs").addEventListener("click", () => { const p = $("#conv-panel"); p.classList.toggle("show"); if (p.classList.contains("show")) renderConvList(); });
 $("#btn-reply-cancel").addEventListener("click", clearReplyTarget);
 $("#input").addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendText(); }
+  const listOpen = $("#mention-list") && $("#mention-list").style.display !== "none";
+  if (listOpen && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+    e.preventDefault();
+    const items = document.querySelectorAll("#mention-list .mi");
+    if (!items.length) return;
+    mentionSel = e.key === "ArrowDown" ? (mentionSel + 1) % items.length : (mentionSel - 1 + items.length) % items.length;
+    mentionRender();
+    return;
+  }
+  if (listOpen && e.key === "Escape") { e.preventDefault(); mentionClose(); return; }
+  if (e.key === "Enter" && !e.shiftKey) {
+    if (listOpen && mentionSel >= 0) {
+      e.preventDefault();
+      const el = document.querySelectorAll("#mention-list .mi")[mentionSel];
+      if (el) mentionPick(el.dataset.id);
+      return;
+    }
+    e.preventDefault(); sendText();
+  }
 });
-$("#input").addEventListener("input", autoGrow);
+$("#input").addEventListener("input", () => { autoGrow(); mentionRender(); });
 $("#btn-attach").addEventListener("click", () => $("#file-input").click());
 bindMicButton();
 bindRecReview();
@@ -2640,7 +2686,7 @@ $("#gate-token").addEventListener("keydown", (e) => { if (e.key === "Enter") $("
 /* ---------- boot / polling ---------- */
 let qrPoll = null;
 function boot() {
-  loadMessages(); loadUsage(); loadStatus();
+  loadMessages(); loadUsage(); loadStatus(); loadFleetAgents();
   const savedKey = localStorage.getItem(OR_KEY_LS);
   if (savedKey) $("#or-key-input").value = savedKey;
   loadOrKeyStatus();
@@ -2658,6 +2704,39 @@ function boot() {
   }, 1000);
 }
 if (!token) showGate(); else boot();
+
+/* ---------- v1.3.4: server-unavailable retry + @-mention picker ---------- */
+$("#srv-retry").addEventListener("click", () => { hideSrvDown(); loadMessages(); loadStatus(); });
+let fleetAgents = [];   // [{id, name}] from /api/agents (router + specialists)
+let mentionSel = -1;    // highlighted index in the open mention list
+async function loadFleetAgents() {
+  try { const d = await api("/api/agents"); fleetAgents = (d && d.agents) || []; }
+  catch (e) { fleetAgents = []; }
+}
+function mentionClose() { const l = $("#mention-list"); if (l) { l.style.display = "none"; l.innerHTML = ""; } mentionSel = -1; }
+function mentionQuery() {
+  const input = $("#input"); const pos = input.selectionStart || 0;
+  const before = input.value.slice(0, pos);
+  const m = before.match(/@([^\s@]*)$/);
+  return m ? { q: m[1].toLowerCase(), start: pos - m[0].length } : null;
+}
+function mentionRender() {
+  const q = mentionQuery(); const list = $("#mention-list");
+  if (!q || !fleetAgents.length) { mentionClose(); return; }
+  const hits = fleetAgents.filter(a => a.id.toLowerCase().includes(q.q) || (a.name || "").includes(q.q)).slice(0, 8);
+  if (!hits.length) { mentionClose(); return; }
+  if (mentionSel < 0 || mentionSel >= hits.length) mentionSel = 0;
+  list.innerHTML = hits.map((a, i) =>
+    `<div class="mi${i === mentionSel ? " sel" : ""}" data-id="${esc(a.id)}"><span class="mid">@${esc(a.id)}</span><span class="mname">${esc(a.name || "")}</span></div>`).join("");
+  list.style.display = "block";
+  list.querySelectorAll(".mi").forEach(el => el.addEventListener("mousedown", (e) => { e.preventDefault(); mentionPick(el.dataset.id); }));
+}
+function mentionPick(id) {
+  const input = $("#input"); const q = mentionQuery(); if (!q) { mentionClose(); return; }
+  const pos = input.selectionStart || 0;
+  input.value = input.value.slice(0, q.start) + "@" + id + " " + input.value.slice(pos);
+  input.focus(); mentionClose(); autoGrow();
+}
 </script>
 </body>
 </html>

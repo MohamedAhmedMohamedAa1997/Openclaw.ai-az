@@ -12,6 +12,7 @@ What it serves:
   GET  /api/status       gateway/proxy health, channels, disk/load, QR state
   GET  /api/usage        OpenRouter quota + model catalog + per-model usage
   GET  /api/messages     chat history (newest last)
+  GET  /api/agents       fleet roster (router + specialists) for @-mentions
   POST /api/chat         {text} -> Muse-Claw reply via the local proxy,
                          auto-fallback across free models, least-used first
   POST /api/upload       multipart file -> stored, recorded as a chat message
@@ -1062,16 +1063,56 @@ def _chat_dry_run_message(result):
     return {"id": "dry-run",
             "ts": now_utc().isoformat().replace("+00:00", "Z"),
             "role": "assistant", "kind": "text",
-            "text": result["reply"], "model": result["model"]}
+            "text": result["reply"], "model": result["model"],
+            "agent": result.get("agent") or "router",
+            "agent_name": result.get("agent_name") or _agent_name(result.get("agent") or "router")}
 
 
-def gateway_team_chat(user_text: str) -> str:
-    """Ask the gateway agent team (main + specialists) via the CLI.
+_FLEET_AGENT_NAMES = None  # lazy cache: agent id -> Arabic name (from openclaw.json)
+
+
+def _fleet_agent_names() -> dict:
+    """Agent id -> Arabic name, from the gateway config (fleet roster)."""
+    global _FLEET_AGENT_NAMES
+    if _FLEET_AGENT_NAMES is None:
+        _FLEET_AGENT_NAMES = {}
+        try:
+            cfg = json.loads((HOME / ".openclaw" / "openclaw.json").read_text(encoding="utf-8"))
+            for _aid, _ent in ((cfg.get("agents") or {}).get("entries") or {}).items():
+                if isinstance(_ent, dict) and _ent.get("name"):
+                    _FLEET_AGENT_NAMES[_aid] = _ent["name"]
+        except Exception:
+            _FLEET_AGENT_NAMES = {}
+    return _FLEET_AGENT_NAMES
+
+
+def _agent_name(agent_id: str) -> str:
+    return _fleet_agent_names().get(agent_id) or agent_id
+
+
+def _parse_target_agent(user_text: str) -> tuple:
+    """@id targeting (fleet): if the message starts with @<agent-id>,
+    route to that agent and strip the @id from the task. Unknown @id
+    falls through to the router (it asks for clarification)."""
+    text = (user_text or "").strip()
+    if text.startswith("@"):
+        first = text.split(None, 1)
+        cand = first[0][1:]
+        if cand in _fleet_agent_names():
+            rest = first[1].strip() if len(first) > 1 else ""
+            if not rest:
+                rest = "قدّم نفسك باختصار وما الذي يمكنك مساعدتي فيه؟"
+            return cand, rest
+    return "router", text
+
+
+def gateway_team_chat(user_text: str, agent_id: str = "router") -> str:
+    """Ask the gateway agent team (router + specialists) via the CLI.
     Returns the team's reply text, or "" on failure/timeout.
     The gateway HTTP agent endpoint hangs on real questions (proven
     2026-12-02: no answer in 115 s); the CLI path answers in ~60 s."""
     rc, out, _err = run(
-        _openclaw_cli("agent", "--agent", "main", "-m", user_text, "--timeout", "180"),
+        _openclaw_cli("agent", "--agent", agent_id, "-m", user_text, "--timeout", "180"),
         timeout=GATEWAY_TEAM_TIMEOUT,
     )
     if rc != 0:
@@ -1092,12 +1133,15 @@ def do_chat(user_text: str, reply_to: str | None = None):
     # path fails or times out. A quote-reply carries its quoted message
     # as context so the team answers about the quoted message, not just
     # the latest one.
+    # @id targeting (fleet): a leading @<agent-id> routes to that agent.
+    target_agent, task_text = _parse_target_agent(user_text)
     team_text = (
-        f"رداً على رسالة: \"{reply_to}\"\n{user_text}" if reply_to else user_text
+        f"رداً على رسالة: \"{reply_to}\"\n{task_text}" if reply_to else task_text
     )
-    team_reply = gateway_team_chat(team_text)
+    team_reply = gateway_team_chat(team_text, target_agent)
     if team_reply:
-        return {"status": "ok", "reply": team_reply, "model": "gateway/main", "detail": "team"}
+        return {"status": "ok", "reply": team_reply, "model": f"gateway/{target_agent}",
+                "detail": "team", "agent": target_agent, "agent_name": _agent_name(target_agent)}
     state = openrouter_state()
     key = state.get("key") or {}
     remaining = key.get("freeDailyRemaining")
@@ -3376,7 +3420,8 @@ def _msg_key(m: dict) -> str:
 
 
 def add_message(role: str, kind: str, text: str = "", file_meta: dict | None = None,
-                model: str | None = None, reply_to: str | None = None) -> dict:
+                model: str | None = None, reply_to: str | None = None,
+                agent: str | None = None) -> dict:
     messages = load_messages()
     msg = {
         "id": hashlib.sha256(f"{time.time()}-{secrets.token_hex(8)}".encode()).hexdigest()[:16],
@@ -3389,6 +3434,9 @@ def add_message(role: str, kind: str, text: str = "", file_meta: dict | None = N
         msg["file"] = file_meta
     if model:
         msg["model"] = model
+    if agent:
+        msg["agent"] = agent
+        msg["agent_name"] = _agent_name(agent)
     if reply_to:
         msg["reply_to"] = reply_to
     messages.append(msg)
@@ -4244,6 +4292,24 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "job": _job_view(job)})
         elif path == "/api/messages":
             self._send_json({"ok": True, "messages": load_messages()})
+        elif path == "/api/agents":
+            # Fleet roster for the app's @-mention picker: router + specialists
+            # only. Fleet workspaces are ~/.openclaw/workspace-<id>; infra
+            # agents live under ~/.openclaw/workspaces/ (or main's workspace),
+            # so the workspace prefix is the filter. Router first, then by id.
+            agents = []
+            try:
+                cfg = json.loads((HOME / ".openclaw" / "openclaw.json").read_text(encoding="utf-8"))
+                for _aid, _ent in ((cfg.get("agents") or {}).get("entries") or {}).items():
+                    if not isinstance(_ent, dict) or not _ent.get("name"):
+                        continue
+                    if "/.openclaw/workspace-" not in str(_ent.get("workspace") or ""):
+                        continue
+                    agents.append({"id": _aid, "name": _ent["name"]})
+            except Exception:
+                agents = []
+            agents.sort(key=lambda a: (a["id"] != "router", a["id"]))
+            self._send_json({"ok": True, "agents": agents})
         elif path == "/api/qr/status":
             self._send_json({"ok": True, **qr_state()})
         elif path == "/api/qr/image":
@@ -4349,7 +4415,8 @@ class Handler(BaseHTTPRequestHandler):
                     if dry_run:
                         msg = _chat_dry_run_message(result)
                     else:
-                        msg = add_message("assistant", "text", text=result["reply"], model=result["model"])
+                        msg = add_message("assistant", "text", text=result["reply"], model=result["model"],
+                                          agent=result.get("agent"))
                 with _chat_dedup_lock:
                     if result["status"] == "ok":
                         _chat_recent[key] = {"at": time.time(), "result": result,
@@ -4367,7 +4434,8 @@ class Handler(BaseHTTPRequestHandler):
                     if dry_run:
                         msg = _chat_dry_run_message(result)
                     else:
-                        msg = add_message("assistant", "text", text=result["reply"], model=result["model"])
+                        msg = add_message("assistant", "text", text=result["reply"], model=result["model"],
+                                          agent=result.get("agent"))
                     with _chat_dedup_lock:
                         _chat_recent[key] = {"at": time.time(), "result": result,
                                              "message": msg, "stored": not dry_run}
@@ -4376,8 +4444,10 @@ class Handler(BaseHTTPRequestHandler):
                     # Reused a dry-run turn's text: persist both messages now.
                     if not user_stored:
                         add_message("user", "text", text=text, reply_to=reply_to)
-                    msg = add_message("assistant", "text", text=result["reply"], model=result["model"])
-                self._send_json({"ok": True, "message": msg, "model": result["model"]})
+                    msg = add_message("assistant", "text", text=result["reply"], model=result["model"],
+                                      agent=result.get("agent"))
+                self._send_json({"ok": True, "message": msg, "model": result["model"],
+                                 "agent": result.get("agent"), "agent_name": result.get("agent_name")})
             else:
                 if not dry_run:
                     add_message(

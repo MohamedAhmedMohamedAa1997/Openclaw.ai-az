@@ -17,6 +17,21 @@ if (!bridgeUrl.startsWith("https://")) throw GradleException("BRIDGE_URL must be
 if (bridgeToken.isEmpty()) throw GradleException("Empty bridge token")
 val bridgeHost = URI(bridgeUrl).host ?: throw GradleException("Cannot parse host from BRIDGE_URL")
 
+// v1.3.3 — release signing (NOT debug). The release keystore is NOT in
+// this repo and must never be invented here: it is read from
+// keystore.properties at the project root (storeFile, storePassword,
+// keyAlias, keyPassword), which the user supplies. No release keystore
+// exists yet (only debug.keystore), so a release build CANNOT be signed
+// until the user provides one — the build fails loudly instead of
+// silently falling back to the debug keystore. The manual build
+// (build_manual.py) is unaffected: it signs with the debug keystore,
+// exactly like v1.3.1/v1.3.2.
+val keystorePropertiesFile = rootProject.file("keystore.properties")
+val keystoreProperties = java.util.Properties()
+if (keystorePropertiesFile.exists()) {
+    keystoreProperties.load(java.io.FileInputStream(keystorePropertiesFile))
+}
+
 android {
     namespace = "com.museclaw.app"
     compileSdk = 34
@@ -25,8 +40,8 @@ android {
         applicationId = "com.museclaw.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 24
-        versionName = "1.3.2"
+        versionCode = 26
+        versionName = "1.3.4"
         ndk {
             abiFilters += "arm64-v8a"
         }
@@ -35,11 +50,34 @@ android {
         buildConfigField("String", "BRIDGE_TOKEN", "\"$bridgeToken\"")
     }
 
+    signingConfigs {
+        // Release signing from keystore.properties (user-supplied). If
+        // the file is absent the config is left unconfigured on purpose:
+        // the release build then fails at packaging instead of shipping
+        // a debug-signed "release". See the note at the top of this file.
+        if (keystorePropertiesFile.exists()) {
+            create("release") {
+                keyAlias = keystoreProperties["keyAlias"] as String
+                keyPassword = keystoreProperties["keyPassword"] as String
+                storeFile = file(keystoreProperties["storeFile"] as String)
+                storePassword = keystoreProperties["storePassword"] as String
+            }
+        }
+    }
+
     buildTypes {
         release {
-            isMinifyEnabled = false
-            isShrinkResources = false
-            signingConfig = signingConfigs.getByName("debug")
+            // v1.3.3: R8 minification + resource shrinking for release.
+            // proguard-rules.pro keeps the @JavascriptInterface bridges,
+            // MainActivity and the background receiver — R8 must never
+            // strip or rename them (JS calls them by name).
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+            signingConfig = signingConfigs.findByName("release")
         }
         debug {
             // debug signing (default debug keystore) — sideloadable
