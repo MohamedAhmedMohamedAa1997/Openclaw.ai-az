@@ -12,7 +12,7 @@ What it serves:
   GET  /api/status       gateway/proxy health, channels, disk/load, QR state
   GET  /api/usage        OpenRouter quota + model catalog + per-model usage
   GET  /api/messages     chat history (newest last)
-  GET  /api/agents       fleet roster (router + specialists) for @-mentions
+  GET  /api/agents       fleet roster (orchestrator + specialists) for @-mentions
   POST /api/chat         {text} -> Muse-Claw reply via the local proxy,
                          auto-fallback across free models, least-used first
   POST /api/upload       multipart file -> stored, recorded as a chat message
@@ -1064,8 +1064,8 @@ def _chat_dry_run_message(result):
             "ts": now_utc().isoformat().replace("+00:00", "Z"),
             "role": "assistant", "kind": "text",
             "text": result["reply"], "model": result["model"],
-            "agent": result.get("agent") or "router",
-            "agent_name": result.get("agent_name") or _agent_name(result.get("agent") or "router")}
+            "agent": result.get("agent") or "orchestrator",
+            "agent_name": result.get("agent_name") or _agent_name(result.get("agent") or "orchestrator")}
 
 
 _FLEET_AGENT_NAMES = None  # lazy cache: agent id -> Arabic name (from openclaw.json)
@@ -1093,7 +1093,7 @@ def _agent_name(agent_id: str) -> str:
 def _parse_target_agent(user_text: str) -> tuple:
     """@id targeting (fleet): if the message starts with @<agent-id>,
     route to that agent and strip the @id from the task. Unknown @id
-    falls through to the router (it asks for clarification)."""
+    falls through to the orchestrator (it asks for clarification)."""
     text = (user_text or "").strip()
     if text.startswith("@"):
         first = text.split(None, 1)
@@ -1103,11 +1103,11 @@ def _parse_target_agent(user_text: str) -> tuple:
             if not rest:
                 rest = "قدّم نفسك باختصار وما الذي يمكنك مساعدتي فيه؟"
             return cand, rest
-    return "router", text
+    return "orchestrator", text
 
 
-def gateway_team_chat(user_text: str, agent_id: str = "router") -> str:
-    """Ask the gateway agent team (router + specialists) via the CLI.
+def gateway_team_chat(user_text: str, agent_id: str = "orchestrator") -> str:
+    """Ask the gateway agent team (orchestrator + specialists) via the CLI.
     Returns the team's reply text, or "" on failure/timeout.
     The gateway HTTP agent endpoint hangs on real questions (proven
     2026-12-02: no answer in 115 s); the CLI path answers in ~60 s."""
@@ -4293,7 +4293,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/messages":
             self._send_json({"ok": True, "messages": load_messages()})
         elif path == "/api/agents":
-            # Fleet roster for the app's @-mention picker: router + specialists
+            # Fleet roster for the app's @-mention picker: orchestrator + specialists
             # only. Fleet workspaces are ~/.openclaw/workspace-<id>; infra
             # agents live under ~/.openclaw/workspaces/ (or main's workspace),
             # so the workspace prefix is the filter. Router first, then by id.
@@ -4308,7 +4308,7 @@ class Handler(BaseHTTPRequestHandler):
                     agents.append({"id": _aid, "name": _ent["name"]})
             except Exception:
                 agents = []
-            agents.sort(key=lambda a: (a["id"] != "router", a["id"]))
+            agents.sort(key=lambda a: (a["id"] != "orchestrator", a["id"]))
             self._send_json({"ok": True, "agents": agents})
         elif path == "/api/qr/status":
             self._send_json({"ok": True, **qr_state()})
