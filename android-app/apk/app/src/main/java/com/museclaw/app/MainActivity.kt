@@ -8,6 +8,8 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.provider.Settings
+import android.text.InputType
+import androidx.appcompat.app.AlertDialog
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
@@ -163,6 +165,11 @@ class MainActivity : AppCompatActivity() {
     private var biometricPromptActive = false
     private var biometricEnrollOffered = false
     private var pausedAtMs = 0L
+    // v1.3.13 two-factor gate: the server key for THIS session only.
+    // Never persisted, never pre-filled — it must be entered fresh and
+    // verified live at every opening, together with the fingerprint.
+    private var sessionToken: String? = null
+    private var keyGateActive = false
     // v1.3.9: live voice call — true while a mic-permission request
     // is pending for the call button (granted -> start the call).
     private var pendingCallStart = false
@@ -616,14 +623,14 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         try { isInForeground = true } catch (_: Throwable) { }
-        // v1.3.13: fingerprint on every real return from background —
-        // the lock must actually work, not only on cold start.
+        // v1.3.13: two-factor gate on every return from background —
+        // fingerprint + server key, BOTH must match or the app does not open.
         try {
-            if (isBiometricLockEnabled() && !biometricAuthDone && !biometricPromptActive && pausedAtMs > 0L) {
-                biometricPromptShown = true
-                promptBiometric(
-                    onSuccess = { biometricAuthDone = true },
-                    onFailure = { try { finish() } catch (_: Throwable) { } }
+            if (pausedAtMs > 0L) {
+                val wasAuthed = biometricAuthDone && sessionToken != null
+                runTwoFactorGate(
+                    onBothValid = { if (!wasAuthed) { try { pageLoaded = false; serverHealthy = false; loadFirstPage(null) } catch (_: Throwable) { } } },
+                    onFail = { try { finish() } catch (_: Throwable) { } }
                 )
             }
         } catch (_: Throwable) { }
@@ -637,8 +644,11 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         try { isInForeground = false } catch (_: Throwable) { }
-        // v1.3.13: leaving the app voids the fingerprint auth.
-        try { biometricAuthDone = false; biometricPromptShown = false; pausedAtMs = System.currentTimeMillis() } catch (_: Throwable) { }
+        // v1.3.13: leaving the app voids BOTH factors — the fingerprint
+        // auth, the session key, and the WebView's saved token — so the
+        // next opening must pass the fingerprint + the key again.
+        try { biometricAuthDone = false; biometricPromptShown = false; sessionToken = null; pausedAtMs = System.currentTimeMillis() } catch (_: Throwable) { }
+        try { webView?.evaluateJavascript("try{localStorage.removeItem('claw_token')}catch(e){}", null) } catch (_: Throwable) { }
         releasePerfLocks()
         try { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) } catch (_: Throwable) { }
         super.onPause()
@@ -657,24 +667,122 @@ class MainActivity : AppCompatActivity() {
         return try { prefs().getString("user_auth_token", null)?.trim()?.takeIf { it.isNotEmpty() } } catch (_: Throwable) { null }
     }
 
+    // The token actually used for requests: the key entered this session
+    // first, the baked token only as a fallback before any key is entered.
+    private fun activeToken(): String {
+        return sessionToken?.takeIf { it.isNotEmpty() } ?: try { BuildConfig.BRIDGE_TOKEN } catch (_: Throwable) { "" }
+    }
+
     private fun isBiometricLockEnabled(): Boolean {
         // v1.3.13: fingerprint lock is ON by default — it must actually
         // protect the app, not sit behind a toggle the user never finds.
         return try { prefs().getBoolean("biometric_lock", true) } catch (_: Throwable) { true }
     }
 
-    // Launch gate: biometric lock first (if enabled), then the rest of
-    // the launch (share/shortcut intents, settings sheet on first run,
+    // Launch gate: TWO factors, BOTH must match together or the app does
+    // not open — the fingerprint (if the lock is on) AND the server key
+    // (always, entered fresh and verified live). Then the rest of the
+    // launch (share/shortcut intents, settings sheet on first run,
     // server health check, reply-check schedule).
     private fun beginLaunch(saved: Bundle?) {
-        if (biometricAuthDone) { continueLaunch(saved); return }
-        if (!isBiometricLockEnabled()) { continueLaunch(saved); return }
-        if (biometricPromptActive) { return }
+        // No saved key may ever bypass the gate: drop any token a previous
+        // version persisted, so only the key entered now can open the app.
+        try { prefs().edit().remove("user_auth_token").apply() } catch (_: Throwable) { }
+        runTwoFactorGate(
+            onBothValid = { continueLaunch(saved) },
+            onFail = { try { finish() } catch (_: Throwable) { } }
+        )
+    }
+
+    // Two-factor gate: fingerprint (when the lock is on) + server key
+    // (always). onBothValid runs ONLY when both conditions match together;
+    // otherwise the app does not open. A gate already showing is never doubled.
+    private fun runTwoFactorGate(onBothValid: () -> Unit, onFail: () -> Unit) {
+        if (keyGateActive || biometricPromptActive) return
+        val fingerprintOk = !isBiometricLockEnabled() || biometricAuthDone
+        val keyOk = sessionToken != null
+        if (fingerprintOk && keyOk) { try { onBothValid() } catch (_: Throwable) { }; return }
+        val afterFingerprint: () -> Unit = {
+            if (sessionToken != null) { try { onBothValid() } catch (_: Throwable) { } }
+            else showKeyGate(onValid = { try { onBothValid() } catch (_: Throwable) { } }, onCancel = { try { onFail() } catch (_: Throwable) { } })
+        }
+        if (fingerprintOk) { afterFingerprint(); return }
         biometricPromptShown = true
         promptBiometric(
-            onSuccess = { biometricAuthDone = true; continueLaunch(saved) },
-            onFailure = { try { finish() } catch (_: Throwable) { } }
+            onSuccess = { biometricAuthDone = true; afterFingerprint() },
+            onFailure = { try { onFail() } catch (_: Throwable) { } }
         )
+    }
+
+    // Server-key gate: the key is entered fresh at every opening — never
+    // saved, never pre-filled — and VERIFIED LIVE against the bridge
+    // (/api/status with the entered Bearer must answer ok:true). A wrong
+    // key keeps the gate open for another try; cancelling closes the app.
+    // The app does not open until the key matches.
+    private fun showKeyGate(onValid: () -> Unit, onCancel: () -> Unit) {
+        if (keyGateActive) return
+        keyGateActive = true
+        try {
+            val input = EditText(this).apply {
+                hint = "الصق مفتاح السيرفر"
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                setText("")
+            }
+            val dialog = AlertDialog.Builder(this)
+                .setTitle("مفتاح السيرفر")
+                .setMessage("أدخل مفتاح السيرفر للفتح (مع البصمة)")
+                .setView(input)
+                .setCancelable(false)
+                .setPositiveButton("تحقق وافتح", null)
+                .setNegativeButton("إلغاء") { _, _ -> try { keyGateActive = false } catch (_: Throwable) { }; try { onCancel() } catch (_: Throwable) { } }
+                .create()
+            dialog.setOnShowListener {
+                val okBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                okBtn?.setOnClickListener {
+                    val entered = try { input.text?.toString()?.trim().orEmpty() } catch (_: Throwable) { "" }
+                    if (entered.isEmpty()) { try { Toast.makeText(this, "أدخل المفتاح أولاً", Toast.LENGTH_SHORT).show() } catch (_: Throwable) { }; return@setOnClickListener }
+                    okBtn.isEnabled = false
+                    Thread {
+                        val valid = verifyKeyLive(entered)
+                        runOnUiThread {
+                            try { okBtn.isEnabled = true } catch (_: Throwable) { }
+                            if (valid) {
+                                try { sessionToken = entered } catch (_: Throwable) { }
+                                try { keyGateActive = false } catch (_: Throwable) { }
+                                try { dialog.dismiss() } catch (_: Throwable) { }
+                                try { onValid() } catch (_: Throwable) { }
+                            } else {
+                                try { Toast.makeText(this, "المفتاح غير صحيح، حاول مرة أخرى", Toast.LENGTH_LONG).show() } catch (_: Throwable) { }
+                            }
+                        }
+                    }.start()
+                }
+            }
+            dialog.show()
+        } catch (_: Throwable) {
+            try { keyGateActive = false } catch (_: Throwable) { }
+            try { onCancel() } catch (_: Throwable) { }
+        }
+    }
+
+    // Verify an entered key LIVE against the bridge: /api/status with the
+    // entered Bearer must answer 200 with ok:true. Background thread only.
+    private fun verifyKeyLive(entered: String): Boolean {
+        return try {
+            val base = try { resolveBridgeUrl() } catch (_: Throwable) { null } ?: return false
+            val conn = URL("$base/api/status").openConnection() as HttpURLConnection
+            try {
+                conn.requestMethod = "GET"
+                conn.instanceFollowRedirects = false
+                conn.setRequestProperty("Authorization", "Bearer $entered")
+                conn.connectTimeout = 10_000
+                conn.readTimeout = 10_000
+                conn.connect()
+                if (conn.responseCode != 200) return false
+                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                body.contains("\"ok\": true") || body.contains("\"ok\":true")
+            } finally { try { conn.disconnect() } catch (_: Throwable) { } }
+        } catch (_: Throwable) { false }
     }
 
     private fun continueLaunch(saved: Bundle?) {
@@ -708,7 +816,9 @@ class MainActivity : AppCompatActivity() {
             } else if (can == BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED) {
                 try { prefs().edit().putBoolean("fingerprint_enrolled", false).apply() } catch (_: Throwable) { }
                 // No fingerprint enrolled yet: open the SYSTEM enrollment
-                // screen once so he registers his fingerprint now.
+                // screen once so he registers his fingerprint now. The app
+                // does NOT open until the fingerprint exists and matches:
+                // if he comes back without enrolling, it stays closed.
                 if (!biometricEnrollOffered) {
                     biometricEnrollOffered = true
                     try {
@@ -716,8 +826,9 @@ class MainActivity : AppCompatActivity() {
                             .putExtra(Settings.EXTRA_BIOMETRIC_AUTHENTICATORS_ALLOWED, BiometricManager.Authenticators.BIOMETRIC_STRONG)
                         startActivity(enroll)
                     } catch (_: Throwable) { }
+                    return
                 }
-                onSuccess(); return
+                onFailure(); return
             } else { onSuccess(); return }
             biometricPromptActive = true
             val executor = ContextCompat.getMainExecutor(this)
@@ -763,7 +874,7 @@ class MainActivity : AppCompatActivity() {
             val saveBtn = view.findViewById<Button>(R.id.btn_save)
             val cancelBtn = view.findViewById<Button>(R.id.btn_cancel)
             try { urlField?.setText(userServerUrl() ?: "") } catch (_: Throwable) { }
-            try { tokenField?.setText(userAuthToken() ?: "") } catch (_: Throwable) { }
+            try { tokenField?.setText("") } catch (_: Throwable) { } // never pre-fill a saved key
             try { bioToggle?.isChecked = isBiometricLockEnabled() } catch (_: Throwable) { }
             saveBtn?.setOnClickListener {
                 try { it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY) } catch (_: Throwable) { }
@@ -771,9 +882,12 @@ class MainActivity : AppCompatActivity() {
                     val url = urlField?.text?.toString()?.trim().orEmpty()
                     val tok = tokenField?.text?.toString()?.trim().orEmpty()
                     val bio = bioToggle?.isChecked == true
+                    // v1.3.13: the key is NEVER saved — a token typed here
+                    // applies to this session only (the gate asks again
+                    // at the next opening). Only the URL + the lock persist.
+                    if (tok.isNotEmpty()) { try { sessionToken = tok } catch (_: Throwable) { } }
                     prefs().edit()
                         .putString("user_server_url", url)
-                        .putString("user_auth_token", tok)
                         .putBoolean("biometric_lock", bio)
                         .apply()
                     try { sheet.dismiss() } catch (_: Throwable) { }
@@ -819,7 +933,7 @@ class MainActivity : AppCompatActivity() {
     // never opened. No fake call screen, ever.
     private fun startVoiceCall() {
         val url = userServerUrl() ?: bridgeUrl
-        val tok = userAuthToken() ?: try { BuildConfig.BRIDGE_TOKEN } catch (_: Throwable) { "" }
+        val tok = activeToken()
         if (url.isNullOrEmpty() || tok.isNullOrEmpty()) {
             try {
                 Toast.makeText(this, getString(R.string.call_error_no_server), Toast.LENGTH_LONG).show()
@@ -1704,7 +1818,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
                 val request = DownloadManager.Request(Uri.parse(url)).apply {
-                    addRequestHeader("Authorization", "Bearer ${BuildConfig.BRIDGE_TOKEN}")
+                    addRequestHeader("Authorization", "Bearer ${activeToken()}")
                     addRequestHeader("User-Agent", userAgent)
                     setTitle(fileName)
                     setDescription("Muse-Claw")
@@ -1790,7 +1904,7 @@ class MainActivity : AppCompatActivity() {
                     if (k.equals("Cookie", ignoreCase = true)) continue
                     conn.setRequestProperty(k, v)
                 }
-                conn.setRequestProperty("Authorization", "Bearer ${BuildConfig.BRIDGE_TOKEN}")
+                conn.setRequestProperty("Authorization", "Bearer ${activeToken()}")
                 conn.connect()
                 val status = conn.responseCode
                 val reason = conn.responseMessage?.takeIf { it.isNotBlank() } ?: "Upstream response"
@@ -1866,7 +1980,7 @@ class MainActivity : AppCompatActivity() {
                     val body = if (!isDashboard) {
                         html
                     } else {
-                        val seed = "<script>try{localStorage.setItem('claw_token',${JSONObject.quote(BuildConfig.BRIDGE_TOKEN)});}catch(e){}</script>"
+                        val seed = "<script>try{localStorage.setItem('claw_token',${JSONObject.quote(activeToken())});}catch(e){}</script>"
                         when {
                             html.contains("<head>", ignoreCase = true) ->
                                 html.replaceFirst("<head>", "<head>$seed", ignoreCase = true)
