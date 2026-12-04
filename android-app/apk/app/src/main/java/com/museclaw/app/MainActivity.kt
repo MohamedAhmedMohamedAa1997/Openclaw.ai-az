@@ -7,6 +7,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.provider.Settings
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
@@ -160,6 +161,7 @@ class MainActivity : AppCompatActivity() {
     private var biometricAuthDone = false
     private var biometricPromptShown = false
     private var biometricPromptActive = false
+    private var biometricEnrollOffered = false
     private var pausedAtMs = 0L
     // v1.3.9: live voice call — true while a mic-permission request
     // is pending for the call button (granted -> start the call).
@@ -617,7 +619,7 @@ class MainActivity : AppCompatActivity() {
         // v1.3.13: fingerprint on every real return from background —
         // the lock must actually work, not only on cold start.
         try {
-            if (isBiometricLockEnabled() && !biometricAuthDone && !biometricPromptActive && pausedAtMs > 0L && System.currentTimeMillis() - pausedAtMs > 5000L) {
+            if (isBiometricLockEnabled() && !biometricAuthDone && !biometricPromptActive && pausedAtMs > 0L) {
                 biometricPromptShown = true
                 promptBiometric(
                     onSuccess = { biometricAuthDone = true },
@@ -699,7 +701,24 @@ class MainActivity : AppCompatActivity() {
         try {
             val mgr = BiometricManager.from(this)
             val can = try { mgr.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) } catch (_: Throwable) { BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE }
-            if (can != BiometricManager.BIOMETRIC_SUCCESS) { onSuccess(); return }
+            if (can == BiometricManager.BIOMETRIC_SUCCESS) {
+                // Fingerprint is enrolled: register + save it (first open),
+                // so the lock knows it is set up and asks at every opening.
+                try { prefs().edit().putBoolean("fingerprint_enrolled", true).apply() } catch (_: Throwable) { }
+            } else if (can == BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED) {
+                try { prefs().edit().putBoolean("fingerprint_enrolled", false).apply() } catch (_: Throwable) { }
+                // No fingerprint enrolled yet: open the SYSTEM enrollment
+                // screen once so he registers his fingerprint now.
+                if (!biometricEnrollOffered) {
+                    biometricEnrollOffered = true
+                    try {
+                        val enroll = Intent(Settings.ACTION_BIOMETRIC_ENROLL)
+                            .putExtra(Settings.EXTRA_BIOMETRIC_AUTHENTICATORS_ALLOWED, BiometricManager.Authenticators.BIOMETRIC_STRONG)
+                        startActivity(enroll)
+                    } catch (_: Throwable) { }
+                }
+                onSuccess(); return
+            } else { onSuccess(); return }
             biometricPromptActive = true
             val executor = ContextCompat.getMainExecutor(this)
             val prompt = BiometricPrompt(this, executor, object : BiometricPrompt.AuthenticationCallback() {
