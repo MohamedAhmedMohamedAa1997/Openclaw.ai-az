@@ -11,9 +11,11 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.media.MediaRecorder
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.PowerManager
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -124,6 +126,13 @@ class MainActivity : AppCompatActivity() {
     private var healthCheckThread: Thread? = null
     private var serverHealthy = false
     private var pageLoaded = false
+    // v1.3.8: maximum CPU/GPU/RAM performance — a partial wake lock keeps
+    // the CPU awake and a full-performance Wi-Fi lock keeps the radio at
+    // max throughput while the app is active. Both are acquired in
+    // onResume and released in onPause; every step is guarded so a
+    // failure can never crash the app (launch-crash hardening).
+    private var perfWakeLock: PowerManager.WakeLock? = null
+    private var perfWifiLock: WifiManager.WifiLock? = null
     // Runtime bridge address (v1.0.5): resolved from the public GitHub
     // pointer at launch, never baked — the serveo tunnel URL rotates
     // every ~12 min. v1.0.6 (V2): the address is ONE @Volatile
@@ -138,12 +147,43 @@ class MainActivity : AppCompatActivity() {
     private val bridgeHost: String? get() = bridgeInfo?.host
     private val pointerUrl: String get() = BuildConfig.POINTER_URL
 
-    private companion object {
+    // v1.3.3: companion is public on purpose — MessageCheckReceiver
+    // reads isInForeground. The constants inside stay private.
+    companion object {
         private const val MAX_AUTO_RETRIES = 60        // 60 x 5s = up to 5 min
         private const val AUTO_RETRY_DELAY_MS = 5000L
         private const val MAX_SERVEO_SUBMITS = 3
         private const val MAX_HTML_BYTES = 8 * 1024 * 1024  // 8 MiB HTML cap
         private const val HEALTH_UNCONDITIONAL_AFTER = 4    // ~20 s of failed health checks
+        // v1.3.3: the fixed tunnel domain. The WebView may load ONLY the
+        // bridge host (resolved from the pointer) or this domain — every
+        // other URL opens in the system browser instead.
+        private const val FIXED_SERVEO_HOST = "museclaw.serveousercontent.com"
+        // v1.3.3: foreground flag read by MessageCheckReceiver — a reply
+        // notification fires only while the app is backgrounded. False
+        // when the process is dead (fresh process), which is correct:
+        // a dead process means the app is definitely backgrounded.
+        @Volatile var isInForeground = false
+    }
+
+    // v1.3.3: the only hosts the WebView may ever load. The bridge host
+    // comes from the pointer (it rotates); the fixed serveo domain is
+    // the standing front door. Everything else opens externally.
+    private fun isAllowedHost(host: String?): Boolean {
+        if (host.isNullOrBlank()) return false
+        if (bridgeHost?.equals(host, ignoreCase = true) == true) return true
+        return FIXED_SERVEO_HOST.equals(host, ignoreCase = true)
+    }
+
+    // v1.3.3: true only when the page currently in the WebView is on an
+    // allowed host. Guards every JS bridge, the camera option and the
+    // mic/camera permission grants — none of them may serve a page that
+    // is not ours. A null URL (nothing loaded yet) is NOT allowed.
+    private fun pageIsAllowed(): Boolean {
+        return try {
+            val u = webView?.url ?: return false
+            isAllowedHost(java.net.URL(u).host)
+        } catch (_: Throwable) { false }
     }
 
     private val fileChooserLauncher: ActivityResultLauncher<Intent> =
@@ -225,7 +265,61 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-    // ---- v1.2.3 native recording (MuseClawRecorder JS bridge) ----
+    // v1.3.3: notification permission (Android 13+ only — POST_NOTIFICATIONS
+    // is a runtime permission from API 33; below that, notifications need
+    // no grant). Requested lazily, once, after the first successful page
+    // load — never in onCreate (launch-crash hardening). A denial is
+    // respected: the receiver simply never shows anything, and the app
+    // never asks again.
+    private val notificationPermissionLauncher: ActivityResultLauncher<String> =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            try {
+                getSharedPreferences("museclaw", MODE_PRIVATE)
+                    .edit().putBoolean("notif_perm_asked", true).apply()
+                if (!granted) {
+                    Toast.makeText(
+                        this,
+                        "لن تصلك تنبيهات بالردود الجديدة — فعّل الإشعارات من إعدادات التطبيق",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            } catch (_: Throwable) { }
+        }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        try {
+            if (Build.VERSION.SDK_INT < 33) return
+            val prefs = getSharedPreferences("museclaw", MODE_PRIVATE)
+            if (prefs.getBoolean("notif_perm_asked", false)) return
+            if (ContextCompat.checkSelfPermission(
+                    this, Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED) {
+                prefs.edit().putBoolean("notif_perm_asked", true).apply()
+                return
+            }
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } catch (_: Throwable) { }
+    }
+
+    // v1.3.3: mark the latest assistant reply as seen, so the background
+    // checker never notifies for a reply the user already read in the app.
+    // Runs on a background thread; failures are silent (the next check
+    // simply re-evaluates). Called on every onResume.
+    private fun markLatestAssistantSeen() {
+        try {
+            Thread({
+                try {
+                    val latest = MessageCheckReceiver.fetchLatestAssistant(applicationContext)
+                    if (latest != null) {
+                        getSharedPreferences("museclaw", MODE_PRIVATE).edit()
+                            .putString("last_seen_assistant_id", latest.id)
+                            .putString("last_notified_assistant_id", latest.id)
+                            .apply()
+                    }
+                } catch (_: Throwable) { }
+            }, "mark-seen").start()
+        } catch (_: Throwable) { }
+    }
     // Every outcome is reported to JS through window.__nativeRecStarted /
     // __nativeRecError / __nativeRecStopped — the Kotlin side never shows
     // a toast here: JS switches silently (user instruction 2026-12-01:
@@ -414,6 +508,58 @@ class MainActivity : AppCompatActivity() {
         // the app or leave it blank: any failure degrades to loading the
         // page anyway (its own auto-retry / retry screen takes over).
         startServerHealthCheck(savedInstanceState)
+
+        // v1.3.3: schedule the background reply check (AlarmManager,
+        // every 15 min, inexact). Guarded: a scheduling failure must
+        // never affect launch.
+        try { MessageCheckReceiver.schedule(this) } catch (_: Throwable) { }
+    }
+
+    // v1.3.3: foreground tracking for the reply notifications + mark
+    // the latest reply seen whenever the user returns to the app.
+    // v1.3.8: acquire the performance wake + Wi-Fi locks here so the
+    // CPU stays awake and the radio runs at full performance while
+    // the app is in the foreground.
+    override fun onResume() {
+        super.onResume()
+        try { isInForeground = true } catch (_: Throwable) { }
+        acquirePerfLocks()
+        markLatestAssistantSeen()
+    }
+
+    override fun onPause() {
+        try { isInForeground = false } catch (_: Throwable) { }
+        releasePerfLocks()
+        super.onPause()
+    }
+
+    // v1.3.8: performance locks — PARTIAL_WAKE_LOCK (CPU awake, screen
+    // may sleep) + WifiLock WIFI_MODE_FULL_HIGH_PERF (radio at max
+    // throughput, no power-save throttling). Reference-counted OFF so
+    // one release always fully releases even if acquire ran twice.
+    // Every step guarded: a lock failure degrades silently, never crashes.
+    private fun acquirePerfLocks() {
+        try {
+            if (perfWakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                perfWakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MuseClaw:perf")
+                try { perfWakeLock?.setReferenceCounted(false) } catch (_: Throwable) { }
+            }
+            try { if (perfWakeLock?.isHeld != true) perfWakeLock?.acquire() } catch (_: Throwable) { }
+        } catch (_: Throwable) { }
+        try {
+            if (perfWifiLock == null) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                perfWifiLock = wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "MuseClaw:perf")
+                try { perfWifiLock?.setReferenceCounted(false) } catch (_: Throwable) { }
+            }
+            try { if (perfWifiLock?.isHeld != true) perfWifiLock?.acquire() } catch (_: Throwable) { }
+        } catch (_: Throwable) { }
+    }
+
+    private fun releasePerfLocks() {
+        try { if (perfWakeLock?.isHeld == true) perfWakeLock?.release() } catch (_: Throwable) { }
+        try { if (perfWifiLock?.isHeld == true) perfWifiLock?.release() } catch (_: Throwable) { }
     }
 
     private fun setServerStatus(text: String, colorHex: String) {
@@ -671,12 +817,21 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupWebView(wv: WebView) {
+        // v1.3.8: maximum GPU/CPU performance — full hardware rendering
+        // layer + high render priority, so the WebView uses the GPU and
+        // is scheduled ahead of background work. Guarded: a failure
+        // here must never break WebView setup.
+        try { wv.setLayerType(View.LAYER_TYPE_HARDWARE, null) } catch (_: Throwable) { }
         val settings: WebSettings = wv.settings
+        try { settings.setRenderPriority(WebSettings.RenderPriority.HIGH) } catch (_: Throwable) { }
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
-        // Remotely served dashboard: no local file/content access is needed.
-        // The file chooser still works — it returns content URIs.
-        settings.databaseEnabled = false
+        // v1.3.8: database enabled (was false) so the page's local
+        // storage / database caches work at full speed alongside DOM
+        // storage. Remotely served dashboard: no local file/content
+        // access is needed. The file chooser still works — it returns
+        // content URIs.
+        settings.databaseEnabled = true
         settings.allowFileAccess = false
         settings.allowContentAccess = false
         settings.mediaPlaybackRequiresUserGesture = false
@@ -686,10 +841,12 @@ class MainActivity : AppCompatActivity() {
         settings.setSupportZoom(false)
         // v1.0.8: JS bridge for the pull-to-refresh guard (ui.html
         // reportScrollTop()). One boolean, no data leaves the page.
+        // v1.3.3: the bridge only answers while the loaded page is on
+        // an allowed host — a foreign page must never drive app state.
         try {
             wv.addJavascriptInterface(object : Any() {
                 @JavascriptInterface
-                fun setAtTop(atTop: Boolean) { webAtTop = atTop }
+                fun setAtTop(atTop: Boolean) { if (pageIsAllowed()) webAtTop = atTop }
             }, "MuseClawScroll")
         } catch (_: Throwable) { }
         // v1.1.0: native clipboard for the agent-mode copy buttons
@@ -703,6 +860,8 @@ class MainActivity : AppCompatActivity() {
             wv.addJavascriptInterface(object : Any() {
                 @JavascriptInterface
                 fun copy(text: String) {
+                    // v1.3.3: the clipboard write only serves our own page.
+                    if (!pageIsAllowed()) return
                     try {
                         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
                         cm.setPrimaryClip(ClipData.newPlainText("Muse-Claw", text))
@@ -721,6 +880,11 @@ class MainActivity : AppCompatActivity() {
             wv.addJavascriptInterface(object : Any() {
                 @JavascriptInterface
                 fun start() {
+                    // v1.3.3: the recorder only serves our own page.
+                    if (!pageIsAllowed()) {
+                        nativeRecError("NotAllowedError", "page not allowed")
+                        return
+                    }
                     // @JavascriptInterface runs on a bridge thread: hop
                     // to the UI thread for MediaRecorder + callback order.
                     runOnUiThread {
@@ -749,6 +913,8 @@ class MainActivity : AppCompatActivity() {
 
                 @JavascriptInterface
                 fun stop() {
+                    // v1.3.3: only our own page may stop the recorder.
+                    if (!pageIsAllowed()) return
                     runOnUiThread {
                         try { stopNativeRecording() } catch (e: Throwable) {
                             nativeRecError(e.javaClass.simpleName, e.message ?: "")
@@ -758,6 +924,7 @@ class MainActivity : AppCompatActivity() {
 
                 @JavascriptInterface
                 fun cancel() {
+                    if (!pageIsAllowed()) return
                     runOnUiThread {
                         try { stopNativeRecorderSilently() } catch (_: Throwable) { }
                     }
@@ -765,6 +932,7 @@ class MainActivity : AppCompatActivity() {
 
                 @JavascriptInterface
                 fun pause(): Boolean {
+                    if (!pageIsAllowed()) return false
                     return try {
                         val rec = nativeRecorder ?: return false
                         rec.pause()
@@ -774,6 +942,7 @@ class MainActivity : AppCompatActivity() {
 
                 @JavascriptInterface
                 fun resume(): Boolean {
+                    if (!pageIsAllowed()) return false
                     return try {
                         val rec = nativeRecorder ?: return false
                         rec.resume()
@@ -791,11 +960,13 @@ class MainActivity : AppCompatActivity() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 return try {
                     val u = request?.url ?: return false
-                    // Only the HTTPS bridge host stays inside the WebView;
-                    // anything else opens in the system browser. The token
-                    // is never injected into an external page.
+                    // v1.3.3: ONLY an HTTPS URL on an allowed host stays
+                    // inside the WebView — the bridge host (from the
+                    // pointer) or the fixed serveo domain. Anything
+                    // else opens in the system browser. The token is
+                    // never injected into an external page.
                     if ("https".equals(u.scheme, ignoreCase = true) &&
-                        bridgeHost?.equals(u.host, ignoreCase = true) == true) {
+                        isAllowedHost(u.host)) {
                         false
                     } else {
                         try { startActivity(Intent(Intent.ACTION_VIEW, u)) } catch (_: Throwable) { }
@@ -893,6 +1064,10 @@ class MainActivity : AppCompatActivity() {
                         setServerStatus("متصل بالسيرفر", "#00A884")
                         errorView?.visibility = View.GONE
                         webView?.visibility = View.VISIBLE
+                        // v1.3.3: first successful load is the right
+                        // moment to ask for the notification permission
+                        // (Android 13+) — lazy, post-first-frame.
+                        requestNotificationPermissionIfNeeded()
                     }
                 } catch (_: Throwable) { }
             }
@@ -940,7 +1115,11 @@ class MainActivity : AppCompatActivity() {
                 fileChooserCallback?.onReceiveValue(null)
                 fileChooserCallback = filePathCallback
                 return try {
-                    val cameraGranted = try {
+                    // v1.3.3: the camera option is offered only when the
+                    // page is on an allowed host; the file picker itself
+                    // is host-independent (it returns content URIs).
+                    val pageAllowed = pageIsAllowed()
+                    val cameraGranted = pageAllowed && try {
                         ContextCompat.checkSelfPermission(
                             this@MainActivity, Manifest.permission.CAMERA
                         ) == PackageManager.PERMISSION_GRANTED
@@ -993,10 +1172,18 @@ class MainActivity : AppCompatActivity() {
 
             // v1.2.0 (voice notes): grant the WebView's audio capture only
             // for the in-page mic recorder. Video capture is never granted.
+            // v1.3.3: the grant is origin-gated — the requesting origin
+            // must be on an allowed host (bridge host / fixed serveo
+            // domain). A foreign origin is denied outright.
             override fun onPermissionRequest(request: PermissionRequest?) {
                 val req = request ?: return
                 if (!req.resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) {
                     req.deny()
+                    return
+                }
+                val originHost = try { req.origin?.host } catch (_: Throwable) { null }
+                if (!isAllowedHost(originHost)) {
+                    try { req.deny() } catch (_: Throwable) { }
                     return
                 }
                 val granted = try {
