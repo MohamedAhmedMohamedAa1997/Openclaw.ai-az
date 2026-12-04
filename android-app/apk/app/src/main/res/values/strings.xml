@@ -14,7 +14,7 @@
     <!-- v1.3.9: biometric lock, share target, app shortcuts. -->
     <string name="biometric_lock_label">قفل بالبصمة / الوجه</string>
     <string name="biometric_lock_hint">اطلب البصمة أو الوجه عند فتح التطبيق لحماية التوكن.</string>
-    <string name="biometric_prompt_subtitle">أكّد هويتك لفتح Muse-Claw</string>
+    <string name="biometric_prompt_subtitle">المس مستشعر بصمة الإصبع لفتح Muse-Claw</string>
     <string name="share_ready_to_paste">تم نسخ النص — الصقه في المحادثة</string>
     <string name="share_file_received">تم استلام الملف — أرفقه من داخل المحادثة</string>
     <string name="new_chat">محادثة جديدة</string>

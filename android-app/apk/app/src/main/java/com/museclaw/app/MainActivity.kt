@@ -159,6 +159,8 @@ class MainActivity : AppCompatActivity() {
     // launch (so onResume does not re-prompt).
     private var biometricAuthDone = false
     private var biometricPromptShown = false
+    private var biometricPromptActive = false
+    private var pausedAtMs = 0L
     // v1.3.9: live voice call — true while a mic-permission request
     // is pending for the call button (granted -> start the call).
     private var pendingCallStart = false
@@ -204,6 +206,8 @@ class MainActivity : AppCompatActivity() {
         // bridge host (resolved from the pointer) or this domain — every
         // other URL opens in the system browser instead.
         private const val FIXED_SERVEO_HOST = "museclaw.serveousercontent.com"
+        // v1.3.13: the server moved to the VPS direct URL (no tunnel).
+        private const val FIXED_VPS_HOST = "77-216-195-91.nip.io"
         // v1.3.3: foreground flag read by MessageCheckReceiver — a reply
         // notification fires only while the app is backgrounded. False
         // when the process is dead (fresh process), which is correct:
@@ -217,7 +221,7 @@ class MainActivity : AppCompatActivity() {
     private fun isAllowedHost(host: String?): Boolean {
         if (host.isNullOrBlank()) return false
         if (bridgeHost?.equals(host, ignoreCase = true) == true) return true
-        return FIXED_SERVEO_HOST.equals(host, ignoreCase = true)
+        return FIXED_VPS_HOST.equals(host, ignoreCase = true) || FIXED_SERVEO_HOST.equals(host, ignoreCase = true)
     }
 
     // v1.3.3: true only when the page currently in the WebView is on an
@@ -610,6 +614,17 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         try { isInForeground = true } catch (_: Throwable) { }
+        // v1.3.13: fingerprint on every real return from background —
+        // the lock must actually work, not only on cold start.
+        try {
+            if (isBiometricLockEnabled() && !biometricAuthDone && !biometricPromptActive && pausedAtMs > 0L && System.currentTimeMillis() - pausedAtMs > 5000L) {
+                biometricPromptShown = true
+                promptBiometric(
+                    onSuccess = { biometricAuthDone = true },
+                    onFailure = { try { finish() } catch (_: Throwable) { } }
+                )
+            }
+        } catch (_: Throwable) { }
         acquirePerfLocks()
         // v1.3.9: connection stability — keep the screen on while the
         // app is in the foreground so the WebSocket never drops from a
@@ -620,6 +635,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         try { isInForeground = false } catch (_: Throwable) { }
+        // v1.3.13: leaving the app voids the fingerprint auth.
+        try { biometricAuthDone = false; biometricPromptShown = false; pausedAtMs = System.currentTimeMillis() } catch (_: Throwable) { }
         releasePerfLocks()
         try { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) } catch (_: Throwable) { }
         super.onPause()
@@ -639,7 +656,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun isBiometricLockEnabled(): Boolean {
-        return try { prefs().getBoolean("biometric_lock", false) } catch (_: Throwable) { false }
+        // v1.3.13: fingerprint lock is ON by default — it must actually
+        // protect the app, not sit behind a toggle the user never finds.
+        return try { prefs().getBoolean("biometric_lock", true) } catch (_: Throwable) { true }
     }
 
     // Launch gate: biometric lock first (if enabled), then the rest of
@@ -648,7 +667,7 @@ class MainActivity : AppCompatActivity() {
     private fun beginLaunch(saved: Bundle?) {
         if (biometricAuthDone) { continueLaunch(saved); return }
         if (!isBiometricLockEnabled()) { continueLaunch(saved); return }
-        if (biometricPromptShown) { continueLaunch(saved); return }
+        if (biometricPromptActive) { return }
         biometricPromptShown = true
         promptBiometric(
             onSuccess = { biometricAuthDone = true; continueLaunch(saved) },
@@ -669,21 +688,27 @@ class MainActivity : AppCompatActivity() {
         try { MessageCheckReceiver.schedule(this) } catch (_: Throwable) { }
     }
 
-    // Biometric lock (fingerprint/face) — protects the Gateway Token.
-    // Uses androidx.biometric (in manual_deps since v1.3.9). Every step
-    // guarded: a missing capability or a prompt failure degrades to
+    // Biometric lock — FINGERPRINT ONLY (v1.3.13) — protects the Gateway Token.
+    // Uses androidx.biometric (in manual_deps since v1.3.9). BIOMETRIC_STRONG is
+    // a Class-3 biometric: on the Galaxy A56 that is the fingerprint sensor
+    // (Samsung face unlock is WEAK and does not qualify). No DEVICE_CREDENTIAL
+    // fallback, so the PIN/pattern can never bypass the fingerprint.
+    // Every step guarded: a missing capability or a prompt failure degrades to
     // "no lock" instead of blocking launch.
     private fun promptBiometric(onSuccess: () -> Unit, onFailure: () -> Unit) {
         try {
             val mgr = BiometricManager.from(this)
             val can = try { mgr.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) } catch (_: Throwable) { BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE }
             if (can != BiometricManager.BIOMETRIC_SUCCESS) { onSuccess(); return }
+            biometricPromptActive = true
             val executor = ContextCompat.getMainExecutor(this)
             val prompt = BiometricPrompt(this, executor, object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    try { biometricPromptActive = false } catch (_: Throwable) { }
                     try { onSuccess() } catch (_: Throwable) { }
                 }
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    try { biometricPromptActive = false } catch (_: Throwable) { }
                     try { onFailure() } catch (_: Throwable) { }
                 }
                 override fun onAuthenticationFailed() {
@@ -698,6 +723,7 @@ class MainActivity : AppCompatActivity() {
                 .build()
             prompt.authenticate(info)
         } catch (_: Throwable) {
+            try { biometricPromptActive = false } catch (_: Throwable) { }
             try { onSuccess() } catch (_: Throwable) { }
         }
     }
@@ -1053,7 +1079,10 @@ class MainActivity : AppCompatActivity() {
             if (System.currentTimeMillis() - cachedTs < 24L * 60 * 60 * 1000) {
                 val fallback = cached.trim().trimEnd('/')
                 val host = try { java.net.URL(fallback).host } catch (_: Throwable) { null }
-                if (host != null) {
+                // v1.3.13: the old serveo cache is stale — the server moved
+                // to the VPS direct URL. Never reuse it; fall through to
+                // the pointer (which now holds the direct URL).
+                if (host != null && !host.equals(FIXED_SERVEO_HOST, ignoreCase = true)) {
                     bridgeInfo = BridgeInfo(fallback, host)
                     return fallback
                 }
@@ -1079,7 +1108,9 @@ class MainActivity : AppCompatActivity() {
         if (!cached.isNullOrBlank()) {
             val fallback = cached.trim().trimEnd('/')
             val host = try { java.net.URL(fallback).host } catch (_: Throwable) { null }
-            if (host != null) {
+            // v1.3.13: never fall back to the old serveo URL (dead server
+            // after the cutover) — return null so the retry screen shows.
+            if (host != null && !host.equals(FIXED_SERVEO_HOST, ignoreCase = true)) {
                 setBridgeInfo(fallback, host)
                 return fallback
             }
