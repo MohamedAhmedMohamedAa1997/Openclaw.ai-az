@@ -683,7 +683,7 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
         الإعدادات <span class="chev">‹</span>
       </button>
     </nav>
-    <div class="drawer-foot">الإصدار 1.3.18 • التحكم هنا داخلي فقط — لا يظهر للعلن</div>
+    <div class="drawer-foot">الإصدار 1.3.19 • التحكم هنا داخلي فقط — لا يظهر للعلن</div>
   </aside>
 
   <div class="sheet-back" id="sheet-back">
@@ -1120,6 +1120,11 @@ function renderMessages(list) {
   if (hiddenMsgKeys.size) list = list.filter(m => !hiddenMsgKeys.has(msgKey(m)));
   const sel = selectedConv();
   if (sel) list = list.filter(m => (!sel.fromTs || (m.ts || "") > sel.fromTs) && (!sel.toTs || (m.ts || "") <= sel.toTs));
+  // Dedupe within this list (defense in depth): the same message key must
+  // never render twice on screen, even if the server list contains it
+  // twice (e.g. a retried chat POST that stored a duplicate pair).
+  const seenKeys = new Set();
+  list = list.filter((m) => { const k = msgKey(m); if (seenKeys.has(k)) return false; seenKeys.add(k); return true; });
   const box = $("#messages");
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 120;
   const keys = list.map(msgKey);
@@ -1208,9 +1213,13 @@ function setLine(line) {
   if (line !== "local" && line !== "openrouter") return;
   currentLine = line;
   try { localStorage.setItem("museclaw-line", line); } catch (e) {}
+  // A switch always rebuilds cleanly: drop the old line's rendered keys so
+  // the new line's list is never compared against the old line's.
+  renderedIds = []; renderedLastDay = "";
   markLineUI();
   closeDrawer();
   switchTab("chat");
+  renderUsage();
   loadMessages();
 }
 async function loadLocalModels() {
@@ -1236,7 +1245,7 @@ function renderLocalModelsSheet() {
       b.disabled = true; b.textContent = "بيبدّل…";
       try {
         const d = await api("/api/local-model", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ model: id }) });
-        if (d && d.ok) { toast("اتبدّل للموديل المحلي ✅"); await loadLocalModels(); renderModelSummary(); openLocalModels(); }
+        if (d && d.ok) { toast("اتبدّل للموديل المحلي ✅"); await loadLocalModels(); renderUsage(); renderModelSummary(); openLocalModels(); }
         else toast("تعذّر التبديل — الموديل لسه بيتحمّل؟");
       } catch (e) { toast("تعذّر التبديل — جرّب تاني"); }
     });
@@ -1277,8 +1286,10 @@ function openModelPicker() {
 markLineUI();
 
 async function loadMessages() {
+  const line = currentLine;
   try {
-    const d = await api(currentLine === "local" ? "/api/messages-local" : "/api/messages");
+    const d = await api(line === "local" ? "/api/messages-local" : "/api/messages");
+    if (line !== currentLine) return; // switched lines while fetching — never render the old line's list
     renderMessages(d.messages || []);
     hideSrvDown();
     if (!firstLoadScrolled) { firstLoadScrolled = true; scrollChatToBottom(); }
@@ -1873,6 +1884,15 @@ async function startAgentJob(text, fileId) {
 
 /* ---------- usage / models ---------- */
 function renderUsage() {
+  if (currentLine === "local") {
+    const fill = $("#usage-fill"), text = $("#usage-text"), note = $("#usage-note"), reset = $("#usage-reset");
+    const m = currentLocalModel;
+    text.innerHTML = m ? `الموديل المحلي الحالي: <b>${esc(m.name)}</b>` : "<b>الموديل المحلي</b> — بيتحمّل…";
+    fill.style.width = "100%"; fill.className = "usage-fill";
+    reset.textContent = "";
+    note.textContent = m ? `${esc(m.size || "")} • ${esc(m.speed || "")} — شغال محلي، من غير API` : "";
+    return;
+  }
   if (!usage) return;
   const key = usage.key || {};
   const used = key.freeDailyUsed, limit = key.freeDailyLimit, rem = key.freeDailyRemaining;
@@ -2853,6 +2873,7 @@ $("#gate-token").addEventListener("keydown", (e) => { if (e.key === "Enter") $("
 let qrPoll = null;
 function boot() {
   loadMessages(); loadUsage(); loadStatus(); loadFleetAgents();
+  loadLocalModels().then(renderUsage);
   const savedKey = localStorage.getItem(OR_KEY_LS);
   if (savedKey) $("#or-key-input").value = savedKey;
   loadOrKeyStatus();

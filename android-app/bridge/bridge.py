@@ -1366,6 +1366,12 @@ _CHAT_DEDUP_MAX_ENTRIES = 50
 _chat_dedup_lock = threading.Lock()
 _chat_inflight = {}  # key -> {"event": threading.Event}
 _chat_recent = {}  # key -> {"at": float, "result": dict, "message": dict|None, "stored": bool}
+# Local-line dedup (2026-12-05): the same in-flight/recent machinery, in a
+# SEPARATE namespace so a local turn never collides with a main-line turn.
+# /api/chat-local had none, so api() retrying a slow local turn on a
+# transient serveo drop stored the same message + reply 2-3 times.
+_local_chat_inflight = {}  # key -> {"event": threading.Event}
+_local_chat_recent = {}  # key -> {"at": float, "reply": str, "model": str}
 
 
 def _chat_dedup_key(text, reply_to):
@@ -1378,6 +1384,20 @@ def _chat_dedup_prune(now):
     while len(_chat_recent) > _CHAT_DEDUP_MAX_ENTRIES:
         oldest = min(_chat_recent, key=lambda k: _chat_recent[k]["at"])
         del _chat_recent[oldest]
+
+
+def _local_chat_dedup_key(model_id, text, reply_to):
+    # The model id is part of the key: the same text sent to a different
+    # local model is a different turn.
+    return hashlib.sha256((model_id + "\n" + text + "\n" + (reply_to or "")).encode("utf-8")).hexdigest()
+
+
+def _local_chat_dedup_prune(now):
+    for k in [k for k, v in _local_chat_recent.items() if now - v["at"] > _CHAT_DEDUP_TTL_S]:
+        del _local_chat_recent[k]
+    while len(_local_chat_recent) > _CHAT_DEDUP_MAX_ENTRIES:
+        oldest = min(_local_chat_recent, key=lambda k: _local_chat_recent[k]["at"])
+        del _local_chat_recent[oldest]
 
 
 def _chat_dry_run_message(result):
@@ -4837,6 +4857,13 @@ class Handler(BaseHTTPRequestHandler):
             # LOCAL line: direct chat with the current local model
             # (llama-server for Hermes, Ollama for ollama/*). No gateway
             # team, no OpenRouter. Separate history (messages-local.json).
+            # Idempotency (2026-12-05): mirrors /api/chat — identical
+            # (model, text, reply_to) shares one turn. A retry joins the
+            # in-flight turn or reuses the reply cached within the last
+            # 120 s, so it never stores a second user message and never
+            # runs a second generation. Without this, api() retrying a
+            # slow local turn on a transient serveo drop stored the same
+            # message and reply 2-3 times (user report 2026-12-05).
             payload = self._read_json()
             if not payload or not str(payload.get("text", "")).strip():
                 self._send_json({"ok": False, "error": "empty-text"}, status=400)
@@ -4844,12 +4871,57 @@ class Handler(BaseHTTPRequestHandler):
             text = str(payload["text"]).strip()
             reply_to = str(payload.get("reply_to") or "").strip()[:500] or None
             dry_run = bool(payload.get("dry_run"))
-            if not dry_run:
-                add_local_message("user", "text", text=text, reply_to=reply_to)
-            reply = direct_local_chat(text)
             cur = get_current_local_model()
-            if reply:
+            key = _local_chat_dedup_key(cur["id"], text, reply_to)
+            reply = None
+            fresh = False  # True only if THIS request generated the reply
+            for _attempt in range(3):
+                with _chat_dedup_lock:
+                    _local_chat_dedup_prune(time.time())
+                    recent = _local_chat_recent.get(key)
+                    if recent and recent.get("reply"):
+                        reply = recent["reply"]
+                        break
+                    entry = _local_chat_inflight.get(key)
+                    if entry is None:
+                        entry = {"event": threading.Event()}
+                        _local_chat_inflight[key] = entry
+                        owner = True
+                    else:
+                        owner = False
+                if reply is not None:
+                    break
+                if not owner:
+                    # A local turn can take up to 300 s (Ollama), so the
+                    # join waits 330 s, mirroring GATEWAY_TEAM_TIMEOUT+30.
+                    entry["event"].wait(timeout=330)
+                    continue
+                # Owner: run the one turn for this message.
                 if not dry_run:
+                    add_local_message("user", "text", text=text, reply_to=reply_to)
+                reply = direct_local_chat(text)
+                if reply:
+                    fresh = True
+                    with _chat_dedup_lock:
+                        _local_chat_recent[key] = {"at": time.time(), "reply": reply, "model": cur["id"]}
+                with _chat_dedup_lock:
+                    _local_chat_inflight.pop(key, None)
+                    entry["event"].set()
+                break
+            if reply is None:
+                # Safety net: every join timed out without a result.
+                if not dry_run:
+                    add_local_message("user", "text", text=text, reply_to=reply_to)
+                reply = direct_local_chat(text)
+                if reply:
+                    fresh = True
+                    with _chat_dedup_lock:
+                        _local_chat_recent[key] = {"at": time.time(), "reply": reply, "model": cur["id"]}
+            if reply:
+                # Only the request that generated the reply stores it: a
+                # retry reusing the cached reply must NOT store a second
+                # assistant message (that was the 3rd-message bug).
+                if not dry_run and fresh:
                     add_local_message("assistant", "text", text=reply, model=cur["id"])
                 self._send_json({"ok": True, "status": "ok", "reply": reply, "model": cur["id"]})
             else:
