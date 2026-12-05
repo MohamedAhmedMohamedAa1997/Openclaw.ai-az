@@ -683,7 +683,7 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
         الإعدادات <span class="chev">‹</span>
       </button>
     </nav>
-    <div class="drawer-foot">الإصدار 1.3.17 • التحكم هنا داخلي فقط — لا يظهر للعلن</div>
+    <div class="drawer-foot">الإصدار 1.3.18 • التحكم هنا داخلي فقط — لا يظهر للعلن</div>
   </aside>
 
   <div class="sheet-back" id="sheet-back">
@@ -738,6 +738,12 @@ const fmtDay = (iso) => {
 let token = localStorage.getItem("claw_token") || "";
 let usage = null, statusData = null, models = [], counts = {};
 let currentPrimary = null, currentFallbacks = [];
+let fullModels = null, fullModelsMeta = null;   // moved up from the account
+// section (was line 1917): renderModelSummary() reads fullModels and is
+// called by markLineUI() at init (line ~1269), before the account section
+// executes — a `let` read before its declaration throws a TDZ
+// ReferenceError and halts the whole script (killed all navigation in
+// v1.3.17). Declared here, it is initialised to null before init runs.
 let toastTimer = null;
 /* Freshness cache for the control screen: loadStatus/loadUsage/loadVm and
    loadOpenClaw used to fetch the same endpoints twice per cycle. */
@@ -1194,7 +1200,9 @@ function markLineUI() {
     : "كل موديلات OpenRouter — المجانية أولاً (الأقل استخداماً أولاً)، والمدفوعة بتستهلك من رصيدك لما تشتغل؛ التبديل التلقائي بيجرّب المدفوعة بس لو المجانية خلصت";
   const bm = $("#btn-models"); if (bm) bm.textContent = isLocal ? "الموديلات المحلية" : "كل الموديلات";
   const bo2 = $("#btn-oc-models"); if (bo2) bo2.textContent = isLocal ? "🔍 الموديلات المحلية" : "🔍 كل الموديلات";
-  renderModelSummary();
+  // Safety net (v1.3.18): the summary must never kill the whole script.
+  // If it ever throws again, navigation listeners below still attach.
+  try { renderModelSummary(); } catch (e) { console.error("renderModelSummary failed", e); }
 }
 function setLine(line) {
   if (line !== "local" && line !== "openrouter") return;
@@ -1914,7 +1922,6 @@ let paidBalance = null, paidBalanceKnown = false;
    fetch failed) stays permissive — the server's 402 backstop protects
    a zero balance, so a glitch never re-locks his models. */
 function canUsePaid() { return !paidBalanceKnown || (paidBalance != null && paidBalance > 0); }
-let fullModels = null, fullModelsMeta = null;
 function fmtNum(n) {
   if (n == null || n === "—") return "—";
   return Number(n).toLocaleString("en-US");
