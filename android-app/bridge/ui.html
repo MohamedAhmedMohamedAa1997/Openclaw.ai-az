@@ -348,6 +348,9 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
     <section class="view active" id="view-chat">
       <div class="agent-bar">
         <span class="agent-hint" id="agent-hint">الفريق شغال — اكتب وأي رسالة بتوصل للفريق</span>
+        <span class="pill" id="line-pill">OpenRouter</span>
+        <button class="btn ghost" id="btn-line-local" type="button" title="شات الموديلات المحلية على السيرفر">الشات المحلي</button>
+        <button class="btn ghost" id="btn-line-or" type="button" title="شات الفريق + OpenRouter">OpenRouter</button>
         <button class="btn ghost" id="btn-convs" title="قايمة المحادثات">المحادثات</button>
         <button class="btn ghost" id="btn-clear-chat" title="مسح الدردشة الظاهرة نهائيًا من سجل التطبيق">مسح الدردشة</button>
         <button class="btn ghost" id="btn-jump-top" title="أول رسالة">↑ أول رسالة</button>
@@ -669,7 +672,7 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
         الإعدادات <span class="chev">‹</span>
       </button>
     </nav>
-    <div class="drawer-foot">الإصدار 1.3.13 • التحكم هنا داخلي فقط — لا يظهر للعلن</div>
+    <div class="drawer-foot">الإصدار 1.3.15 • التحكم هنا داخلي فقط — لا يظهر للعلن</div>
   </aside>
 
   <div class="sheet-back" id="sheet-back">
@@ -1149,9 +1152,103 @@ function renderMessages(list) {
 // first load, jump to the bottom instantly (later polls only follow the
 // bottom when the user is already near it — renderMessages handles that).
 let firstLoadScrolled = false;
+/* ---------- LOCAL line (added 2026-12-05, mirrors Hermes) ---------- */
+/* Two chat lines, different endpoints and histories. The LOCAL line talks
+   straight to the local models on this same VPS (llama-server for Hermes,
+   Ollama for ollama/*) through the Muse-Claw bridge — it never touches
+   the gateway team or OpenRouter. The OpenRouter line is the existing
+   team chat, unchanged. The local list auto-updates: any model downloaded
+   later appears under the existing ones, no restart, no manual refresh. */
+let currentLine = "openrouter";
+try { currentLine = localStorage.getItem("museclaw-line") || "openrouter"; } catch (e) {}
+if (currentLine !== "local" && currentLine !== "openrouter") currentLine = "openrouter";
+let localModels = [], currentLocalModel = null;
+function lineLabel() { return currentLine === "local" ? "محلي" : "OpenRouter"; }
+function markLineUI() {
+  const pill = $("#line-pill"); if (pill) pill.textContent = lineLabel();
+  const bl = $("#btn-line-local"), bo = $("#btn-line-or");
+  if (bl) bl.disabled = (currentLine === "local");
+  if (bo) bo.disabled = (currentLine === "openrouter");
+  const hint = $("#agent-hint");
+  if (hint) hint.textContent = currentLine === "local"
+    ? "شات محلي — الموديلات المحلية على السيرفر (Hermes + Ollama)"
+    : "الفريق شغال — اكتب وأي رسالة بتوصل للفريق";
+}
+function setLine(line) {
+  if (line !== "local" && line !== "openrouter") return;
+  currentLine = line;
+  try { localStorage.setItem("museclaw-line", line); } catch (e) {}
+  markLineUI();
+  closeDrawer();
+  switchTab("chat");
+  loadMessages();
+}
+async function loadLocalModels() {
+  try {
+    const d = await api("/api/local-models");
+    localModels = d.models || []; currentLocalModel = (d.models || []).find((m) => m.id === d.current) || null;
+  } catch (e) { /* silent; retry next open */ }
+}
+let localSheetTimer = null;
+function renderLocalModelsSheet() {
+  const cur = currentLocalModel ? currentLocalModel.id : "";
+  const rows = (localModels || []).map((m) => {
+    const isCur = m.id === cur;
+    return `<div class="model-row" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:10px 2px;border-bottom:1px solid var(--line)">
+      <div><b>${esc(m.name)}</b><div class="muted">${esc(m.size || "")} • ${esc(m.speed || "")} • سياق ${esc(String(m.ctx || ""))}</div></div>
+      <button class="btn${isCur ? "" : " ghost"}" data-local-model="${esc(m.id)}" ${isCur ? "disabled" : ""}>${isCur ? "الحالي ✓" : "استخدمه دلوقتي"}</button>
+    </div>`;
+  }).join("");
+  openSheet("الموديلات المحلية", `<div class="muted" style="margin-bottom:6px">موديلات Hermes فوق و Ollama تحتهم — موديلات Hermes بتعيد تشغيل llama-server، وموديلات Ollama بتتبدّل فوراً (Ollama بيحمّل الموديل عند الطلب). القائمة بتتحدث لوحدها: أي موديل جديد بينزل بيظهر تحت اللي موجودين أوتوماتيكياً. الخط المحلي عمره ما بيلمس OpenRouter أو الفريق.</div>` + rows);
+  document.querySelectorAll("[data-local-model]").forEach((b) => {
+    b.addEventListener("click", async () => {
+      const id = b.getAttribute("data-local-model");
+      b.disabled = true; b.textContent = "بيبدّل…";
+      try {
+        const d = await api("/api/local-model", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ model: id }) });
+        if (d && d.ok) { toast("اتبدّل للموديل المحلي ✅"); await loadLocalModels(); openLocalModels(); }
+        else toast("تعذّر التبديل — الموديل لسه بيتحمّل؟");
+      } catch (e) { toast("تعذّر التبديل — جرّب تاني"); }
+    });
+  });
+}
+async function openLocalModels() {
+  // Auto-refresh: while this sheet is open, re-fetch the list every 30 s
+  // and re-render ONLY if something changed (new model downloaded), so a
+  // model pulled while the sheet is open appears under the existing ones
+  // without closing/reopening -- scroll position is preserved.
+  if (localSheetTimer) { clearInterval(localSheetTimer); localSheetTimer = null; }
+  await loadLocalModels();
+  renderLocalModelsSheet();
+  localSheetTimer = setInterval(async () => {
+    try {
+      const back = $("#sheet-back");
+      if (!back || !back.classList.contains("open")) { clearInterval(localSheetTimer); localSheetTimer = null; return; }
+      if (($("#sheet-title") || {}).textContent !== "الموديلات المحلية") { clearInterval(localSheetTimer); localSheetTimer = null; return; }
+      const d = await api("/api/local-models");
+      const ids = (d.models || []).map((m) => m.id).join("|");
+      const curIds = (localModels || []).map((m) => m.id).join("|");
+      const curNow = d.current || "";
+      const curWas = currentLocalModel ? currentLocalModel.id : "";
+      if (ids !== curIds || curNow !== curWas) {
+        const body = $("#sheet-body"); const st = body ? body.scrollTop : 0;
+        localModels = d.models || [];
+        currentLocalModel = (d.models || []).find((m) => m.id === d.current) || null;
+        renderLocalModelsSheet();
+        if (body) body.scrollTop = st;
+      }
+    } catch (e) { /* silent; retry next tick */ }
+  }, 30000);
+}
+function openModelPicker() {
+  if (currentLine === "local") { openLocalModels(); return; }
+  loadUsage().then(openModels);
+}
+markLineUI();
+
 async function loadMessages() {
   try {
-    const d = await api("/api/messages");
+    const d = await api(currentLine === "local" ? "/api/messages-local" : "/api/messages");
     renderMessages(d.messages || []);
     hideSrvDown();
     if (!firstLoadScrolled) { firstLoadScrolled = true; scrollChatToBottom(); }
@@ -1175,7 +1272,7 @@ async function clearChatDisplay() {
   try { localStorage.setItem("museclaw-cleared-before-ts", clearedBeforeTs); } catch (e) {}
   renderMessages(lastRenderedList);
   try {
-    await api("/api/messages/clear", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ before_ts: last.ts }) });
+    await api(currentLine === "local" ? "/api/messages-local/clear" : "/api/messages/clear", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ before_ts: last.ts }) });
     await loadMessages();
   } catch (e) {
     toast("تعذّر مسح الدردشة من السيرفر — اتخفت من الشاشة بس");
@@ -1194,7 +1291,7 @@ async function hideMessage(m) {
   try {
     const body = {};
     if (m.id) body.id = m.id; else body.key = key;
-    const d = await api("/api/messages/delete", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body) });
+    const d = await api(currentLine === "local" ? "/api/messages-local/delete" : "/api/messages/delete", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body) });
     if (d && d.deleted) {
       hiddenMsgKeys.delete(key);
       try { localStorage.setItem("museclaw-hidden-msgs", JSON.stringify([...hiddenMsgKeys].slice(-500))); } catch (e) {}
@@ -1228,7 +1325,10 @@ async function sendText() {
     // quoted message's context.
     const body = { text };
     if (replyTarget) body.reply_to = replyTarget.text;
-    const res = await api("/api/chat", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body), timeout: 300000, noRetryOnTimeout: true });
+    // LOCAL line: direct local chat (no team, no OpenRouter). OpenRouter
+    // line: the existing team chat, unchanged.
+    const chatPath = currentLine === "local" ? "/api/chat-local" : "/api/chat";
+    const res = await api(chatPath, { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body), timeout: 300000, noRetryOnTimeout: true });
     // A real quota exhaustion comes back as a 200 with status
     // "quota_exceeded" — only then show the quota toast.
     if (res && res.status === "quota_exceeded") {
@@ -1237,7 +1337,7 @@ async function sendText() {
     clearReplyTarget();
   } catch (e) {
     if (e.message !== "unauthorized") {
-      const d = await api("/api/messages").catch(() => null);
+      const d = await api(currentLine === "local" ? "/api/messages-local" : "/api/messages").catch(() => null);
       if (d) renderMessages(d.messages || []);
       // Any failure here is a transport/server error, NOT the quota:
       // say what actually happened instead of blaming the quota.
@@ -1935,7 +2035,7 @@ function openSheet(title, bodyHtml) {
   $("#sheet-body").innerHTML = bodyHtml;
   $("#sheet-back").classList.add("open");
 }
-function closeSheet() { $("#sheet-back").classList.remove("open"); }
+function closeSheet() { if (typeof localSheetTimer !== "undefined" && localSheetTimer) { clearInterval(localSheetTimer); localSheetTimer = null; } $("#sheet-back").classList.remove("open"); }
 async function openModels() {
   let meta = fullModelsMeta;
   try { meta = await loadFullModels(); }
@@ -2634,7 +2734,9 @@ $("#file-input").addEventListener("change", async (e) => {
   }
   catch (err) { toast("تعذّر رفع الملف: " + err.message); }
 });
-$("#btn-model").addEventListener("click", () => { loadUsage().then(openModels); });
+$("#btn-model").addEventListener("click", () => { openModelPicker(); });
+$("#btn-line-local").addEventListener("click", () => { setLine("local"); });
+$("#btn-line-or").addEventListener("click", () => { setLine("openrouter"); });
 $("#btn-models").addEventListener("click", () => { loadUsage().then(openModels); });
 $("#btn-autoswitch").addEventListener("click", activateAutoSwitch);
 $("#btn-qr").addEventListener("click", startQr);

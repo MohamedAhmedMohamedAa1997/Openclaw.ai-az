@@ -172,6 +172,296 @@ SYSTEM_PROMPT = (
     "Keep replies short unless he asks for detail."
 )
 
+# ---- Local models (the LOCAL chat line, added 2026-12-05) ---------------
+# The local models live on this same VPS but are served by the Hermes side:
+# llama-server on 127.0.0.1:18801 (5 Hermes GGUF models) and Ollama on
+# 127.0.0.1:11434 (free models). This bridge REUSES them on localhost --
+# it never starts a second llama-server or a second Ollama. The state file
+# is SHARED with the Hermes bridge (/root/workspace/hermes/bridge/data/
+# current_local_model.json) so both bridges always agree on the current
+# local model and never fight over llama-server. Mirrors the Hermes
+# bridge's all_local_models approach: 5 Hermes FIRST, then every installed
+# Ollama model UNDERNEATH, dynamically discovered so a model downloaded
+# later appears automatically (auto-update).
+LLAMA_SERVER_PORT = 18801
+OLLAMA_BASE = "http://127.0.0.1:11434"
+LLAMA_MODELS_DIR = Path("/root/workspace/hermes/models")
+HERMES_BRIDGE_DATA = Path("/root/workspace/hermes/bridge/data")
+CURRENT_LOCAL_MODEL_FILE = HERMES_BRIDGE_DATA / "current_local_model.json"
+
+LOCAL_MODELS = [
+    {"id": "hermes-3-llama-3.2-3b", "name": "Hermes 3 \u00b7 Llama 3.2 \u00b7 3B",
+     "gguf": "Hermes-3-Llama-3.2-3B.Q4_K_M.gguf", "alias": "hermes-local",
+     "ctx": 16384, "temp": 0.8, "size": "1.9 GB", "speed": "15-32 tok/s",
+     "native_ctx": 131072, "reasoning": False, "template": None},
+    {"id": "hermes-3-llama-3.1-8b", "name": "Hermes 3 \u00b7 Llama 3.1 \u00b7 8B",
+     "gguf": "Hermes-3-Llama-3.1-8B.Q4_K_M.gguf", "alias": "hermes-local",
+     "ctx": 16384, "temp": 0.8, "size": "4.9 GB", "speed": "6-14 tok/s",
+     "native_ctx": 131072, "reasoning": False,
+     "template": "NousResearch-Hermes-3-Llama-3.1-8B-tool_use.jinja"},
+    {"id": "hermes-2-pro-mistral-7b", "name": "Hermes 2 Pro \u00b7 Mistral \u00b7 7B",
+     "gguf": "Hermes-2-Pro-Mistral-7B.Q4_K_M.gguf", "alias": "hermes-local",
+     "ctx": 8192, "temp": 0.8, "size": "4 GB", "speed": "6-14 tok/s",
+     "native_ctx": 8192, "reasoning": False,
+     "template": "NousResearch-Hermes-2-Pro-Mistral-7B-tool_use.jinja"},
+    {"id": "hermes-4-14b", "name": "Hermes 4 \u00b7 Qwen3 \u00b7 14B",
+     "gguf": "Hermes-4-14B_Q4_k_m.gguf", "alias": "hermes-local",
+     "ctx": 32768, "temp": 0.6, "size": "9 GB", "speed": "1-8 tok/s",
+     "native_ctx": 40960, "reasoning": True, "template": None,
+     "reasoning_format": "deepseek", "top_p": 0.95, "top_k": 20},
+    {"id": "deephermes-3-8b", "name": "DeepHermes 3 \u00b7 Llama 3.1 \u00b7 8B (reasoning)",
+     "gguf": "DeepHermes-3-Llama-3-8B-q6.gguf", "alias": "hermes-local",
+     "ctx": 16384, "temp": 0.8, "size": "6.2 GB", "speed": "6-14 tok/s",
+     "native_ctx": 131072, "reasoning": True, "template": None,
+     "reasoning_format": "deepseek"},
+]
+LOCAL_MODELS_BY_ID = {m["id"]: m for m in LOCAL_MODELS}
+DEFAULT_LOCAL_MODEL = "hermes-3-llama-3.2-3b"
+
+OLLAMA_MODELS = [
+    {"id": "ollama/llama3.1:8b", "name": "Ollama \u00b7 Llama 3.1 \u00b7 8B",
+     "ollama": "llama3.1:8b", "alias": "ollama",
+     "ctx": 8192, "temp": 0.7, "size": "4.9 GB", "speed": "CPU",
+     "reasoning": False},
+    {"id": "ollama/llama3.2:3b", "name": "Ollama \u00b7 Llama 3.2 \u00b7 3B",
+     "ollama": "llama3.2:3b", "alias": "ollama",
+     "ctx": 8192, "temp": 0.7, "size": "2.0 GB", "speed": "CPU",
+     "reasoning": False},
+    {"id": "ollama/mistral:7b", "name": "Ollama \u00b7 Mistral \u00b7 7B",
+     "ollama": "mistral:7b", "alias": "ollama",
+     "ctx": 8192, "temp": 0.7, "size": "4.1 GB", "speed": "CPU",
+     "reasoning": False},
+    {"id": "ollama/qwen2.5:7b", "name": "Ollama \u00b7 Qwen 2.5 \u00b7 7B",
+     "ollama": "qwen2.5:7b", "alias": "ollama",
+     "ctx": 8192, "temp": 0.7, "size": "4.7 GB", "speed": "CPU",
+     "reasoning": False},
+    {"id": "ollama/gemma2:9b", "name": "Ollama \u00b7 Gemma 2 \u00b7 9B",
+     "ollama": "gemma2:9b", "alias": "ollama",
+     "ctx": 8192, "temp": 0.7, "size": "5.4 GB", "speed": "CPU",
+     "reasoning": False},
+    {"id": "ollama/phi3:mini", "name": "Ollama \u00b7 Phi-3 Mini",
+     "ollama": "phi3:mini", "alias": "ollama",
+     "ctx": 8192, "temp": 0.7, "size": "2.3 GB", "speed": "CPU",
+     "reasoning": False},
+    {"id": "ollama/deepseek-r1:8b", "name": "Ollama \u00b7 DeepSeek R1 \u00b7 8B (reasoning)",
+     "ollama": "deepseek-r1:8b", "alias": "ollama",
+     "ctx": 8192, "temp": 0.7, "size": "5.2 GB", "speed": "CPU",
+     "reasoning": True},
+    {"id": "ollama/codellama:7b", "name": "Ollama \u00b7 Code Llama \u00b7 7B",
+     "ollama": "codellama:7b", "alias": "ollama",
+     "ctx": 8192, "temp": 0.7, "size": "3.8 GB", "speed": "CPU",
+     "reasoning": False},
+]
+OLLAMA_MODELS_BY_ID = {m["id"]: m for m in OLLAMA_MODELS}
+
+
+def _human_size(n_bytes) -> str:
+    """Bytes -> '4.9 GB' / '397 MB' for the local-screen size column."""
+    try:
+        n = float(n_bytes)
+    except Exception:
+        return ""
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
+        n /= 1024
+    return ""
+
+
+def _ollama_tags() -> list:
+    """Raw /api/tags model list ([{name, size, ...}]). [] on failure."""
+    try:
+        req = urllib.request.Request(OLLAMA_BASE + "/api/tags", method="GET")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            d = json.loads(resp.read().decode("utf-8"))
+        return [m for m in (d.get("models") or []) if m.get("name")]
+    except Exception:
+        return []
+
+
+def ollama_installed_models() -> set:
+    """Names actually pulled in Ollama (from /api/tags). Empty set on failure."""
+    return {m["name"] for m in _ollama_tags()}
+
+
+def _ollama_model_entry(name: str, size_bytes) -> dict:
+    """A local-screen entry for an installed Ollama model that is NOT in
+    the hardcoded OLLAMA_MODELS list (auto-update: a model pulled later
+    still appears, under the known ones)."""
+    return {"id": "ollama/" + name, "name": "Ollama \u00b7 " + name,
+            "ollama": name, "alias": "ollama",
+            "ctx": 8192, "temp": 0.7, "size": _human_size(size_bytes),
+            "speed": "CPU", "reasoning": ("r1" in name.lower())}
+
+
+def _discover_hermes_ggufs() -> list:
+    """GGUF files in the models dir that are NOT in the hardcoded
+    LOCAL_MODELS list (auto-update: a GGUF added later still appears,
+    right after the 5 Hermes models, before the Ollama ones)."""
+    known = {m.get("gguf") for m in LOCAL_MODELS}
+    out = []
+    try:
+        files = sorted(LLAMA_MODELS_DIR.glob("*.gguf"),
+                       key=lambda f: f.name.lower())
+    except Exception:
+        return out
+    for f in files:
+        if f.name in known:
+            continue
+        stem = f.name[:-5]  # strip ".gguf"
+        mid = stem.lower().replace("_", "-").replace(" ", "-")
+        try:
+            size = _human_size(f.stat().st_size)
+        except Exception:
+            size = ""
+        out.append({"id": "hermes-" + mid, "name": "Hermes \u00b7 " + stem,
+                    "gguf": f.name, "alias": "hermes-local",
+                    "ctx": 16384, "temp": 0.8, "size": size,
+                    "speed": "CPU", "reasoning": False})
+    return out
+
+
+def resolve_local_model(model_id: str):
+    """Entry for ANY local model id: hardcoded Hermes, discovered GGUF,
+    hardcoded Ollama, or dynamically discovered Ollama. None if unknown."""
+    m = LOCAL_MODELS_BY_ID.get(model_id)
+    if m:
+        return m
+    for g in _discover_hermes_ggufs():
+        if g["id"] == model_id:
+            return g
+    o = OLLAMA_MODELS_BY_ID.get(model_id)
+    if o:
+        return o
+    if isinstance(model_id, str) and model_id.startswith("ollama/"):
+        name = model_id[len("ollama/"):]
+        for t in _ollama_tags():
+            if t["name"] == name:
+                return _ollama_model_entry(name, t.get("size"))
+    return None
+
+
+def all_local_models() -> list:
+    """The local-screen list, AUTO-UPDATING: the 5 Hermes models FIRST,
+    then any extra GGUFs found on disk, then the Ollama models that are
+    actually installed UNDERNEATH them (known ones first in their order,
+    then any newly pulled ones sorted by name). A model downloaded later
+    appears here on the next /api/local-models call -- no restart needed."""
+    tags = _ollama_tags()
+    installed = {m["name"] for m in tags}
+    known = [m for m in OLLAMA_MODELS if m["ollama"] in installed]
+    known_names = {m["ollama"] for m in known}
+    extra = [_ollama_model_entry(m["name"], m.get("size"))
+             for m in tags if m["name"] not in known_names]
+    extra.sort(key=lambda e: e["ollama"].lower())
+    return list(LOCAL_MODELS) + _discover_hermes_ggufs() + known + extra
+
+
+def get_current_local_model() -> dict:
+    """Which local model is current (SHARED state file with the Hermes
+    bridge). Resolves hardcoded, discovered-GGUF and dynamic-Ollama ids."""
+    try:
+        cur = json.loads(CURRENT_LOCAL_MODEL_FILE.read_text(encoding="utf-8"))
+        m = resolve_local_model(cur.get("id"))
+        if m:
+            return m
+    except Exception:
+        pass
+    return LOCAL_MODELS_BY_ID[DEFAULT_LOCAL_MODEL]
+
+
+def set_local_model(model_id: str) -> dict:
+    """Switch the LOCAL line to another model. Hermes models restart
+    llama-server (shared with the Hermes bridge -- the state file is
+    shared, so both bridges agree). Ollama models need NO restart --
+    Ollama loads the model on demand at chat time."""
+    entry = resolve_local_model(model_id)
+    if entry is None:
+        return {"ok": False, "error": "unknown-model"}
+    if entry.get("alias") == "ollama":
+        if entry["ollama"] not in ollama_installed_models():
+            return {"ok": False, "error": "model-not-downloaded", "model": entry["id"]}
+        try:
+            CURRENT_LOCAL_MODEL_FILE.write_text(
+                json.dumps({"id": entry["id"], "at": now_utc().isoformat()}, ensure_ascii=False),
+                encoding="utf-8")
+        except Exception:
+            pass
+        return {"ok": True, "model": entry}
+    m = entry
+    gguf = LLAMA_MODELS_DIR / m["gguf"]
+    if not gguf.exists():
+        return {"ok": False, "error": "model-not-downloaded", "model": m["id"]}
+    run(["systemctl", "stop", "hermes-llama"], timeout=30)
+    try:
+        CURRENT_LOCAL_MODEL_FILE.write_text(
+            json.dumps({"id": m["id"], "gguf": m["gguf"], "at": now_utc().isoformat()}, ensure_ascii=False),
+            encoding="utf-8")
+    except Exception:
+        pass
+    rc, _out, _err = run(["systemctl", "start", "hermes-llama"], timeout=30)
+    if rc != 0:
+        return {"ok": False, "error": "llama-start-failed", "model": m["id"]}
+    return {"ok": True, "model": m}
+
+
+def direct_ollama_chat(user_text: str, model_name: str) -> str:
+    """Direct chat via Ollama's OpenAI-compatible endpoint
+    (http://127.0.0.1:11434/v1/chat/completions). Ollama loads the model on
+    demand and unloads the previous one. CPU inference is slow -- the
+    timeout is 300 s. Returns the reply text, or "" on failure."""
+    body = json.dumps({
+        "model": model_name,
+        "messages": [
+            {"role": "system", "content": "You are Muse-Claw, a helpful AI assistant. Answer in the same language the user writes in (Arabic / Egyptian dialect by default). Be concise, warm and helpful."},
+            {"role": "user", "content": user_text},
+        ],
+        "max_tokens": 1024,
+        "temperature": 0.7,
+        "stream": False,
+    }).encode("utf-8")
+    try:
+        req = urllib.request.Request(
+            OLLAMA_BASE + "/v1/chat/completions",
+            data=body, method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            d = json.loads(resp.read().decode("utf-8"))
+        return ((d.get("choices") or [{}])[0].get("message") or {}).get("content", "").strip()
+    except Exception:
+        return ""
+
+
+def direct_local_chat(user_text: str) -> str:
+    """Direct local chat: the current local model, no gateway team, no
+    OpenRouter. Hermes models go to llama-server (hermes-local alias);
+    Ollama models go to Ollama. Returns the reply text, or "" on failure."""
+    cur = get_current_local_model()
+    if cur.get("alias") == "ollama":
+        return direct_ollama_chat(user_text, cur["ollama"])
+    body = json.dumps({
+        "model": "hermes-local",
+        "messages": [
+            {"role": "system", "content": "You are Muse-Claw, a helpful AI assistant. Answer in the same language the user writes in (Arabic / Egyptian dialect by default). Be concise, warm and helpful."},
+            {"role": "user", "content": user_text},
+        ],
+        "max_tokens": 1024,
+        "temperature": 0.7,
+    }).encode("utf-8")
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{LLAMA_SERVER_PORT}/v1/chat/completions",
+            data=body, method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            d = json.loads(resp.read().decode("utf-8"))
+        return ((d.get("choices") or [{}])[0].get("message") or {}).get("content", "").strip()
+    except Exception:
+        return ""
+
+
 _lock = threading.Lock()
 _state_cache = {"at": 0.0, "data": None}
 _channels_cache = {"at": 0.0, "data": None}
@@ -3450,6 +3740,46 @@ def _msg_key(m: dict) -> str:
     return f"{m.get('ts', '')}|{m.get('role', '')}|{len(m.get('text') or '')}"
 
 
+LOCAL_MESSAGES_FILE = DATA / "messages-local.json"
+
+
+def load_local_messages() -> list:
+    """The LOCAL line's own history (separate from the main team chat)."""
+    try:
+        data = json.loads(LOCAL_MESSAGES_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def save_local_messages(messages: list) -> None:
+    with _lock:
+        tmp = LOCAL_MESSAGES_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(messages, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, LOCAL_MESSAGES_FILE)
+
+
+def add_local_message(role: str, kind: str, text: str = "", file_meta: dict | None = None,
+                      model: str | None = None, reply_to: str | None = None) -> dict:
+    messages = load_local_messages()
+    msg = {
+        "id": hashlib.sha256(f"{time.time()}-{secrets.token_hex(8)}".encode()).hexdigest()[:16],
+        "ts": now_utc().isoformat().replace("+00:00", "Z"),
+        "role": role,
+        "kind": kind,
+        "text": text,
+    }
+    if file_meta:
+        msg["file"] = file_meta
+    if model:
+        msg["model"] = model
+    if reply_to:
+        msg["reply_to"] = reply_to
+    messages.append(msg)
+    save_local_messages(messages[-500:])
+    return msg
+
+
 def add_message(role: str, kind: str, text: str = "", file_meta: dict | None = None,
                 model: str | None = None, reply_to: str | None = None,
                 agent: str | None = None) -> dict:
@@ -4323,6 +4653,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "job": _job_view(job)})
         elif path == "/api/messages":
             self._send_json({"ok": True, "messages": load_messages()})
+        elif path == "/api/local-models":
+            cur = get_current_local_model()
+            self._send_json({"ok": True, "models": all_local_models(), "current": cur["id"]})
+        elif path == "/api/messages-local":
+            self._send_json({"ok": True, "messages": load_local_messages()})
         elif path == "/api/agents":
             # Fleet roster for the app's @-mention picker: orchestrator + specialists
             # only. Fleet workspaces are ~/.openclaw/workspace-<id>; infra
@@ -4498,6 +4833,32 @@ class Handler(BaseHTTPRequestHandler):
                         "detail": redact(result.get("detail", "")),
                     }
                 )
+        elif path == "/api/chat-local":
+            # LOCAL line: direct chat with the current local model
+            # (llama-server for Hermes, Ollama for ollama/*). No gateway
+            # team, no OpenRouter. Separate history (messages-local.json).
+            payload = self._read_json()
+            if not payload or not str(payload.get("text", "")).strip():
+                self._send_json({"ok": False, "error": "empty-text"}, status=400)
+                return
+            text = str(payload["text"]).strip()
+            reply_to = str(payload.get("reply_to") or "").strip()[:500] or None
+            dry_run = bool(payload.get("dry_run"))
+            if not dry_run:
+                add_local_message("user", "text", text=text, reply_to=reply_to)
+            reply = direct_local_chat(text)
+            cur = get_current_local_model()
+            if reply:
+                if not dry_run:
+                    add_local_message("assistant", "text", text=reply, model=cur["id"])
+                self._send_json({"ok": True, "status": "ok", "reply": reply, "model": cur["id"]})
+            else:
+                self._send_json({"ok": False, "status": "error", "detail": "local model did not answer"})
+        elif path == "/api/local-model":
+            payload = self._read_json() or {}
+            model_id = str(payload.get("model") or "").strip()
+            result = set_local_model(model_id)
+            self._send_json(result)
         elif path == "/api/messages/delete":
             # Delete ONE message from the app's chat history (2026-12-03):
             # the app's delete button used to hide the bubble on the
@@ -4556,6 +4917,53 @@ class Handler(BaseHTTPRequestHandler):
                 deleted += 1
             if deleted:
                 save_messages(kept)
+            self._send_json({"ok": True, "deleted": deleted})
+        elif path == "/api/messages-local/delete":
+            payload = self._read_json() or {}
+            msg_id = str(payload.get("id") or "").strip()
+            msg_key = str(payload.get("key") or "").strip()
+            if not msg_id and not msg_key:
+                self._send_json({"ok": False, "error": "missing-id"}, status=400)
+                return
+            messages = load_local_messages()
+            kept = []
+            deleted = 0
+            for m in messages:
+                if msg_id and m.get("id") == msg_id:
+                    deleted += 1
+                    continue
+                if msg_key and _msg_key(m) == msg_key:
+                    deleted += 1
+                    continue
+                kept.append(m)
+            if deleted:
+                save_local_messages(kept)
+            self._send_json({"ok": True, "deleted": deleted})
+        elif path == "/api/messages-local/clear":
+            payload = self._read_json() or {}
+            before_ts = str(payload.get("before_ts") or "").strip() or None
+            from_ts = str(payload.get("from_ts") or "").strip() or None
+            to_ts = str(payload.get("to_ts") or "").strip() or None
+            if not before_ts and not from_ts and not to_ts:
+                self._send_json({"ok": False, "error": "missing-range"}, status=400)
+                return
+            messages = load_local_messages()
+            kept = []
+            deleted = 0
+            for m in messages:
+                ts = str(m.get("ts") or "")
+                if before_ts and ts > before_ts:
+                    kept.append(m)
+                    continue
+                if from_ts and ts <= from_ts:
+                    kept.append(m)
+                    continue
+                if to_ts and ts > to_ts:
+                    kept.append(m)
+                    continue
+                deleted += 1
+            if deleted:
+                save_local_messages(kept)
             self._send_json({"ok": True, "deleted": deleted})
         elif path == "/api/agent":
             payload = self._read_json()

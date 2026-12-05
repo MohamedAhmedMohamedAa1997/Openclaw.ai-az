@@ -215,7 +215,9 @@ class MainActivity : AppCompatActivity() {
         // bridge host (resolved from the pointer) or this domain — every
         // other URL opens in the system browser instead.
         private const val FIXED_SERVEO_HOST = "museclaw.serveousercontent.com"
-        // v1.3.13: the server moved to the VPS direct URL (no tunnel).
+        // v1.3.15: the server is back on the FIXED serveo link
+        // (museclaw.serveousercontent.com); the direct URL below stays
+        // only as a last-resort fallback, never the shown/default link.
         private const val FIXED_VPS_HOST = "77-216-195-91.nip.io"
         // v1.3.14: the Worker door is retired too (it forwarded to the old
         // serveo tunnel). Never reuse a cached Worker-door URL either.
@@ -663,7 +665,15 @@ class MainActivity : AppCompatActivity() {
     private fun prefs() = getSharedPreferences("museclaw", MODE_PRIVATE)
 
     private fun userServerUrl(): String? {
-        return try { prefs().getString("user_server_url", null)?.trim()?.takeIf { it.isNotEmpty() } } catch (_: Throwable) { null }
+        return try {
+            val u = prefs().getString("user_server_url", null)?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            // v1.3.15: a saved DIRECT url (nip.io:8443, from before the fixed
+            // serveo link existed) must not override the fixed link — treat
+            // it as unset so the pointer/serveo URL is used.
+            val host = try { java.net.URL(u).host } catch (_: Throwable) { null }
+            if (host != null && host.equals(FIXED_VPS_HOST, ignoreCase = true)) return null
+            u
+        } catch (_: Throwable) { null }
     }
 
     private fun userAuthToken(): String? {
@@ -884,7 +894,7 @@ class MainActivity : AppCompatActivity() {
             val bioToggle = view.findViewById<Switch>(R.id.biometric_toggle)
             val saveBtn = view.findViewById<Button>(R.id.btn_save)
             val cancelBtn = view.findViewById<Button>(R.id.btn_cancel)
-            try { urlField?.setText(userServerUrl() ?: "") } catch (_: Throwable) { }
+            try { urlField?.setText(userServerUrl() ?: bridgeUrl ?: "") } catch (_: Throwable) { }
             try { tokenField?.setText("") } catch (_: Throwable) { } // never pre-fill a saved key
             try { bioToggle?.isChecked = isBiometricLockEnabled() } catch (_: Throwable) { }
             saveBtn?.setOnClickListener {
@@ -1208,31 +1218,20 @@ class MainActivity : AppCompatActivity() {
         return null
     }
 
-    // v1.3.0: the pointer (tunnel.json) holds the static Worker
-    // front-door URL — it never changes. A fresh cached URL (TTL 24 h
-    // from the last network fetch) skips the GitHub fetch entirely:
-    // faster launch, less data, less battery. A forced refresh
-    // (auto-retry) or an expired cache fetches from GitHub as before.
-    // The fast path sets the volatile snapshot directly so the fetch
-    // timestamp is NOT refreshed (the TTL is real, not sliding).
+    // v1.3.15: mirror Hermes v1.0.2 — the POINTER is the source of truth
+    // for the fixed link and must be read FIRST. The old 24 h cached-URL
+    // fast path used to shadow it: a cached direct URL (nip.io:8443)
+    // kept the app on the direct URL after the pointer moved to serveo.
+    // Pointer unreachable: fall back to the last-known URL, but never a
+    // stale DIRECT url — the fixed link is serveo now. Final fallback:
+    // the FIXED serveo link. The direct VPS URL stays only as a last
+    // resort inside the app's retry path, never as the shown/default link.
     private fun resolveBridgeUrl(forceRefresh: Boolean = false): String? {
         val prefs = getSharedPreferences("museclaw", MODE_PRIVATE)
         val cached = prefs.getString("last_bridge_url", null)
-        if (!forceRefresh && !cached.isNullOrBlank()) {
-            val cachedTs = prefs.getLong("last_bridge_url_ts", 0L)
-            if (System.currentTimeMillis() - cachedTs < 24L * 60 * 60 * 1000) {
-                val fallback = cached.trim().trimEnd('/')
-                val host = try { java.net.URL(fallback).host } catch (_: Throwable) { null }
-                // v1.3.13/1.3.14: the old serveo cache and the retired
-                // Worker door are stale — the server moved to the VPS
-                // direct URL. Never reuse either; fall through to the
-                // pointer (which now holds the direct URL).
-                if (host != null && !host.equals(FIXED_SERVEO_HOST, ignoreCase = true) && !host.equals(FIXED_WORKER_HOST, ignoreCase = true)) {
-                    bridgeInfo = BridgeInfo(fallback, host)
-                    return fallback
-                }
-            }
-        }
+        // v1.3.15: the POINTER is the source of truth for the fixed link and
+        // must be read FIRST — a cached direct URL (24 h TTL) used to shadow
+        // it, so the app kept showing :8443 after the pointer moved to serveo.
         repeat(3) { attempt ->
             try {
                 val body = fetchPointerText()
@@ -1249,19 +1248,22 @@ class MainActivity : AppCompatActivity() {
             } catch (_: Throwable) { /* fall through to retry / cache */ }
             if (attempt < 2) { try { Thread.sleep(1000) } catch (_: Throwable) { } }
         }
-        // Pointer unreachable: fall back to the last-known URL.
+        // Pointer unreachable: fall back to the last-known URL, but never a
+        // stale DIRECT url — the fixed link is serveo now.
         if (!cached.isNullOrBlank()) {
             val fallback = cached.trim().trimEnd('/')
             val host = try { java.net.URL(fallback).host } catch (_: Throwable) { null }
-            // v1.3.13: never fall back to the old serveo URL (dead server
-            // after the cutover) — return null so the retry screen shows.
-            if (host != null && !host.equals(FIXED_SERVEO_HOST, ignoreCase = true)) {
+            if (host != null && host.equals(FIXED_SERVEO_HOST, ignoreCase = true)) {
                 setBridgeInfo(fallback, host)
                 return fallback
             }
         }
-        setBridgeInfo(null, null)
-        return null
+        // Final fallback: the FIXED serveo link.
+        // The direct VPS URL stays only as a last resort inside the app's
+        // retry path, never as the shown/default link.
+        val fixed = "https://$FIXED_SERVEO_HOST"
+        setBridgeInfo(fixed, FIXED_SERVEO_HOST)
+        return fixed
     }
 
     private fun checkHealthz(): Boolean {

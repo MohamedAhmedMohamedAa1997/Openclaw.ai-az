@@ -40,8 +40,8 @@ android {
         applicationId = "com.museclaw.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 36
-        versionName = "1.3.14"
+        versionCode = 37
+        versionName = "1.3.15"
         ndk {
             abiFilters += "arm64-v8a"
         }
