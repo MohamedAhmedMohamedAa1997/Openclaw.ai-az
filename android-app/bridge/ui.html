@@ -93,6 +93,15 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
 .jump-btn.show{opacity:1;pointer-events:auto;transform:translateY(0)}
 /* ---------- agent mode ---------- */
 .agent-bar{flex:none;display:flex;align-items:center;gap:10px;padding:8px 14px;background:var(--panel);border-bottom:1px solid var(--border);font-size:13px;color:var(--text2)}
+/* Two chat lines (mirrors Hermes): the active-line pill in the header + the
+   prominent line switcher at the top of the chat view. Each line is its own
+   chat screen — local (Hermes + Ollama on the server) vs OpenRouter. */
+.line-pill{display:inline-block;font-size:11px;font-weight:700;color:var(--accent);border:1px solid var(--accent);border-radius:999px;padding:2px 8px;vertical-align:middle;margin-inline-start:6px}
+.line-switch{flex:none;display:flex;gap:8px;padding:10px 12px;background:var(--panel);border-bottom:1px solid var(--border)}
+.line-switch .line-btn{flex:1;padding:10px 6px;border-radius:10px;border:1px solid var(--border);background:var(--panel2);color:var(--text);font-size:13px;font-weight:700;cursor:pointer}
+.line-switch .line-btn.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.line-switch .line-btn small{display:block;font-weight:400;font-size:11px;opacity:.85;margin-top:2px}
+.line-switch .line-toggle{flex:0 0 auto;padding:10px 12px;border-radius:10px;border:1px solid var(--accent);background:var(--accent-soft);color:var(--accent);font-size:13px;font-weight:700;cursor:pointer}
 .agent-hint{flex:1;color:var(--muted);font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .conv-panel{flex:none;background:var(--panel);border-bottom:1px solid var(--border);padding:8px 12px;display:none;max-height:220px;overflow:auto}
 .conv-panel.show{display:block}
@@ -323,7 +332,7 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
       </button>
       <div class="avatar" id="avatar">🦞</div>
       <div class="appbar-titles">
-        <h1>Muse-Claw</h1>
+        <h1>Muse-Claw</h1> <span class="line-pill" id="line-pill">OpenRouter</span>
         <p id="presence"><span class="dot"></span><span id="presence-text">متصل بالسيرفر</span></p>
       </div>
       <button class="icon-btn" id="btn-model" title="تبديل النموذج" aria-label="تبديل النموذج">
@@ -346,11 +355,13 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
   <main>
     <!-- ================= Chat ================= -->
     <section class="view active" id="view-chat">
+      <div class="line-switch" role="group" aria-label="خط الشات">
+        <button class="line-btn" id="btn-line-local" type="button">الشات المحلي<small>موديلات Hermes + Ollama على السيرفر</small></button>
+        <button class="line-toggle" id="btn-line-toggle" type="button" title="بدّل بين الشات المحلي و OpenRouter">⇄ تبديل</button>
+        <button class="line-btn" id="btn-line-or" type="button">شات OpenRouter<small>كل موديلات openrouter.ai</small></button>
+      </div>
       <div class="agent-bar">
         <span class="agent-hint" id="agent-hint">الفريق شغال — اكتب وأي رسالة بتوصل للفريق</span>
-        <span class="pill" id="line-pill">OpenRouter</span>
-        <button class="btn ghost" id="btn-line-local" type="button" title="شات الموديلات المحلية على السيرفر">الشات المحلي</button>
-        <button class="btn ghost" id="btn-line-or" type="button" title="شات الفريق + OpenRouter">OpenRouter</button>
         <button class="btn ghost" id="btn-convs" title="قايمة المحادثات">المحادثات</button>
         <button class="btn ghost" id="btn-clear-chat" title="مسح الدردشة الظاهرة نهائيًا من سجل التطبيق">مسح الدردشة</button>
         <button class="btn ghost" id="btn-jump-top" title="أول رسالة">↑ أول رسالة</button>
@@ -672,7 +683,7 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
         الإعدادات <span class="chev">‹</span>
       </button>
     </nav>
-    <div class="drawer-foot">الإصدار 1.3.15 • التحكم هنا داخلي فقط — لا يظهر للعلن</div>
+    <div class="drawer-foot">الإصدار 1.3.16 • التحكم هنا داخلي فقط — لا يظهر للعلن</div>
   </aside>
 
   <div class="sheet-back" id="sheet-back">
@@ -1167,8 +1178,8 @@ function lineLabel() { return currentLine === "local" ? "محلي" : "OpenRouter
 function markLineUI() {
   const pill = $("#line-pill"); if (pill) pill.textContent = lineLabel();
   const bl = $("#btn-line-local"), bo = $("#btn-line-or");
-  if (bl) bl.disabled = (currentLine === "local");
-  if (bo) bo.disabled = (currentLine === "openrouter");
+  if (bl) bl.classList.toggle("on", currentLine === "local");
+  if (bo) bo.classList.toggle("on", currentLine === "openrouter");
   const hint = $("#agent-hint");
   if (hint) hint.textContent = currentLine === "local"
     ? "شات محلي — الموديلات المحلية على السيرفر (Hermes + Ollama)"
@@ -2737,6 +2748,7 @@ $("#file-input").addEventListener("change", async (e) => {
 $("#btn-model").addEventListener("click", () => { openModelPicker(); });
 $("#btn-line-local").addEventListener("click", () => { setLine("local"); });
 $("#btn-line-or").addEventListener("click", () => { setLine("openrouter"); });
+$("#btn-line-toggle").addEventListener("click", () => { setLine(currentLine === "local" ? "openrouter" : "local"); });
 $("#btn-models").addEventListener("click", () => { loadUsage().then(openModels); });
 $("#btn-autoswitch").addEventListener("click", activateAutoSwitch);
 $("#btn-qr").addEventListener("click", startQr);
