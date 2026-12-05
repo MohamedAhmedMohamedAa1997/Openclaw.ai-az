@@ -155,8 +155,22 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(502, {"error": "proxy error"})
             return
         if self.path == "/v1/models":
+            # OpenRouter /models is a PUBLIC endpoint (no auth required).
+            # Use the app-entered key when the bridge passes one
+            # (X-Bridge-Key, loopback only); otherwise call it without an
+            # Authorization header instead of failing for lack of a bearer.
+            bridge_key = (self.headers.get("X-Bridge-Key") or "").strip()
+            if not bridge_key.startswith("sk-or-"):
+                bridge_key = ""
             try:
-                req = upstream_request("GET", "/models", None)
+                if bridge_key:
+                    req = upstream_request("GET", "/models", None, bearer=bridge_key)
+                else:
+                    req = urllib.request.Request(
+                        UPSTREAM + "/models",
+                        method="GET",
+                        headers={"Accept": "application/json"},
+                    )
                 with urllib.request.build_opener(NoRedirect()).open(
                     req, timeout=60
                 ) as resp:

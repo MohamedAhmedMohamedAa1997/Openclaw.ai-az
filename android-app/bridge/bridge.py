@@ -471,9 +471,20 @@ def _gateway_openrouter_primary() -> str | None:
         entry = ((agents.get("entries") or {}).get("main") or {}).get("model")
         if not isinstance(entry, dict) or not entry.get("primary"):
             entry = (agents.get("defaults") or {}).get("model") or {}
+        # The gateway primary may be "router/current" (the per-app router),
+        # which is NOT an OpenRouter model id. Scan primary + fallbacks for
+        # the first openrouter/* model; return None if there is none (the
+        # router then uses its default nemotron model).
+        candidates = []
         primary = entry.get("primary")
         if isinstance(primary, str):
-            return primary[len("openrouter/"):] if primary.startswith("openrouter/") else primary
+            candidates.append(primary)
+        fb = entry.get("fallbacks") or []
+        if isinstance(fb, list):
+            candidates.extend([x for x in fb if isinstance(x, str)])
+        for c in candidates:
+            if c.startswith("openrouter/"):
+                return c[len("openrouter/"):]
     except Exception:
         pass
     return None
@@ -523,7 +534,7 @@ def direct_ollama_chat(user_text: str, model_name: str) -> str:
     body = json.dumps({
         "model": model_name,
         "messages": [
-            {"role": "system", "content": "You are Muse-Claw, a helpful AI assistant. Answer in the same language the user writes in (Arabic / Egyptian dialect by default). Be concise, warm and helpful."},
+            {"role": "system", "content": "You are Muse-Claw, Mohamed's personal AI. Answer in Egyptian Arabic, directly and briefly. Keep replies short - one or two sentences unless the user asks for more. If the user asks for one word, answer with one word. Never repeat the question back."},
             {"role": "user", "content": user_text},
         ],
         "max_tokens": 1024,
@@ -553,7 +564,7 @@ def direct_local_chat(user_text: str) -> str:
     body = json.dumps({
         "model": "hermes-local",
         "messages": [
-            {"role": "system", "content": "You are Muse-Claw, a helpful AI assistant. Answer in the same language the user writes in (Arabic / Egyptian dialect by default). Be concise, warm and helpful."},
+            {"role": "system", "content": "You are Muse-Claw, Mohamed's personal AI. Answer in Egyptian Arabic, directly and briefly. Keep replies short - one or two sentences unless the user asks for more. If the user asks for one word, answer with one word. Never repeat the question back."},
             {"role": "user", "content": user_text},
         ],
         "max_tokens": 1024,
