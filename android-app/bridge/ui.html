@@ -1209,10 +1209,16 @@ function markLineUI() {
   // If it ever throws again, navigation listeners below still attach.
   try { renderModelSummary(); } catch (e) { console.error("renderModelSummary failed", e); }
 }
+function syncLineToBridge() {
+  // Tell the bridge (and through it the Telegram/Discord bots) which line
+  // is current. Fire-and-forget: the UI never blocks on it.
+  try { api("/api/set-line", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ line: currentLine }) }).catch(() => {}); } catch (e) {}
+}
 function setLine(line) {
   if (line !== "local" && line !== "openrouter") return;
   currentLine = line;
   try { localStorage.setItem("museclaw-line", line); } catch (e) {}
+  syncLineToBridge();
   // A switch always rebuilds cleanly: drop the old line's rendered keys so
   // the new line's list is never compared against the old line's.
   renderedIds = []; renderedLastDay = "";
@@ -1284,6 +1290,7 @@ function openModelPicker() {
   loadUsage().then(openModels);
 }
 markLineUI();
+syncLineToBridge(); // boot: report the stored line so the bots follow it.
 
 async function loadMessages() {
   const line = currentLine;
@@ -2872,6 +2879,7 @@ $("#gate-token").addEventListener("keydown", (e) => { if (e.key === "Enter") $("
 /* ---------- boot / polling ---------- */
 let qrPoll = null;
 function boot() {
+  syncLineToBridge(); // report the stored line so the bots follow it.
   loadMessages(); loadUsage(); loadStatus(); loadFleetAgents();
   loadLocalModels().then(renderUsage);
   const savedKey = localStorage.getItem(OR_KEY_LS);

@@ -405,6 +405,89 @@ def set_local_model(model_id: str) -> dict:
     return {"ok": True, "model": m}
 
 
+CURRENT_LINE_FILE = DATA / "current_line.json"
+
+
+def get_current_line() -> str:
+    """Which line the app is on (local vs openrouter). The app reports it
+    via POST /api/set-line whenever the user switches lines (and at boot).
+    The Telegram/Discord bots follow this line. Defaults to openrouter."""
+    try:
+        line = json.loads(CURRENT_LINE_FILE.read_text(encoding="utf-8")).get("line")
+        if line in ("local", "openrouter"):
+            return line
+    except Exception:
+        pass
+    return "openrouter"
+
+
+def set_current_line(line: str) -> str:
+    """Record the app's current line (local/openrouter). Atomic write."""
+    line = "local" if line == "local" else "openrouter"
+    try:
+        tmp = CURRENT_LINE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"line": line, "at": now_utc().isoformat()}, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, CURRENT_LINE_FILE)
+    except Exception:
+        pass
+    return line
+
+
+def _gateway_openrouter_primary() -> str | None:
+    """The app's current OpenRouter primary, read DIRECTLY from the gateway
+    config (agents.entries.main.model.primary, else agents.defaults.model.primary).
+    Mirrors page_openrouter.read_current but without the subprocess/network
+    cost -- the model router calls this on every bot turn."""
+    try:
+        cfg = json.loads((HOME / ".openclaw" / "openclaw.json").read_text(encoding="utf-8"))
+        agents = cfg.get("agents") or {}
+        entry = ((agents.get("entries") or {}).get("main") or {}).get("model")
+        if not isinstance(entry, dict) or not entry.get("primary"):
+            entry = (agents.get("defaults") or {}).get("model") or {}
+        primary = entry.get("primary")
+        if isinstance(primary, str):
+            return primary[len("openrouter/"):] if primary.startswith("openrouter/") else primary
+    except Exception:
+        pass
+    return None
+
+
+def get_current_pick() -> dict:
+    """The app's CURRENT pick for the bots: {line, local_model, openrouter_model}.
+    line comes from the app (POST /api/set-line); the local model from the
+    shared file; the OpenRouter primary from the gateway config."""
+    line = get_current_line()
+    cur = get_current_local_model()
+    return {
+        "line": line,
+        "local_model": {"id": cur.get("id"), "alias": cur.get("alias"), "ollama": cur.get("ollama")},
+        "openrouter_model": _gateway_openrouter_primary(),
+    }
+
+
+def _router_resolve() -> tuple:
+    """Resolve the current pick to a backend (url, model, timeout).
+    Returns (url, model, timeout). Never raises."""
+    pick = get_current_pick()
+    if pick["line"] == "local":
+        cur = pick["local_model"]
+        if cur.get("alias") == "ollama" and cur.get("ollama"):
+            return (OLLAMA_BASE + "/v1/chat/completions", cur["ollama"], 300)
+        return (f"http://127.0.0.1:{LLAMA_SERVER_PORT}/v1/chat/completions", "hermes-local", 300)
+    model = pick.get("openrouter_model") or "nvidia/nemotron-3.5-super-vl:free"
+    return (PROXY + "/v1/chat/completions", model, CHAT_MODEL_TIMEOUT)
+
+
+def _router_headers() -> dict:
+    """Headers for a router backend call (the app key rides loopback-only
+    to the proxy when one is active, exactly like proxy_chat)."""
+    headers = {"Content-Type": "application/json"}
+    app_key = get_app_key()
+    if app_key:
+        headers["X-Bridge-Key"] = app_key
+    return headers
+
+
 def direct_ollama_chat(user_text: str, model_name: str) -> str:
     """Direct chat via Ollama's OpenAI-compatible endpoint
     (http://127.0.0.1:11434/v1/chat/completions). Ollama loads the model on
@@ -4574,6 +4657,80 @@ class Handler(BaseHTTPRequestHandler):
             pass
         self._body_consumed = True
 
+    def _handle_model_router(self):
+        """OpenAI-compatible model router for the bots (2026-12-05): the
+        gateway's orchestrator calls this as its primary provider. The router
+        resolves the app's CURRENT pick (line + model) at request time and
+        forwards the gateway's full request (messages, tools, params) to the
+        right backend -- llama-server / Ollama when the app is on the LOCAL
+        line, the OpenRouter proxy with the current primary when on OpenRouter.
+        The gateway's messages ride through untouched, so the agent persona
+        is preserved. Streaming is passed through (SSE); non-streaming
+        returns the backend JSON as-is. Backend errors are returned with the
+        backend status so the gateway falls back to its chain."""
+        body = self._read_json(max_bytes=4_000_000)
+        if not isinstance(body, dict) or not isinstance(body.get("messages"), list):
+            self._send_json({"error": {"message": "messages (list) is required", "type": "invalid_request"}}, status=400)
+            return
+        url, model, timeout = _router_resolve()
+        backend_body = dict(body)
+        backend_body["model"] = model
+        stream = bool(body.get("stream"))
+        headers = _router_headers()
+        payload = json.dumps(backend_body).encode("utf-8")
+        req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+        if not stream:
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8", "replace"))
+                self._send_json(data, status=resp.status)
+            except urllib.error.HTTPError as exc:
+                try:
+                    detail = json.loads(exc.read().decode("utf-8", "replace"))
+                except Exception:
+                    detail = {"error": {"message": f"backend HTTP {exc.code}", "type": "backend_error"}}
+                self._send_json(detail, status=exc.code)
+            except Exception as exc:  # noqa: BLE001 - network surface is wide
+                self._send_json({"error": {"message": f"{type(exc).__name__}: {exc}", "type": "backend_error"}}, status=502)
+            return
+        # Streaming passthrough (SSE): the gateway asked for a stream, so the
+        # backend's SSE is relayed chunk-by-chunk. The connection closes at
+        # the end (the backend sends [DONE]); the gateway opens a fresh one
+        # next turn. A backend error status is returned as JSON, never as SSE.
+        try:
+            resp = urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            try:
+                detail = json.loads(exc.read().decode("utf-8", "replace"))
+            except Exception:
+                detail = {"error": {"message": f"backend HTTP {exc.code}", "type": "backend_error"}}
+            self._send_json(detail, status=exc.code)
+            return
+        except Exception as exc:  # noqa: BLE001 - network surface is wide
+            self._send_json({"error": {"message": f"{type(exc).__name__}: {exc}", "type": "backend_error"}}, status=502)
+            return
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            while True:
+                chunk = resp.read(8192)
+                if not chunk:
+                    break
+                try:
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    break
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
     # -- routing -----------------------------------------------------------
     def do_GET(self):
         self._body_consumed = False
@@ -4676,6 +4833,10 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/local-models":
             cur = get_current_local_model()
             self._send_json({"ok": True, "models": all_local_models(), "current": cur["id"]})
+        elif path == "/api/pick":
+            # The bots' current pick (line + model on each line), for the
+            # app status and for verifying the bots follow the app.
+            self._send_json({"ok": True, **get_current_pick()})
         elif path == "/api/messages-local":
             self._send_json({"ok": True, "messages": load_local_messages()})
         elif path == "/api/agents":
@@ -4742,6 +4903,12 @@ class Handler(BaseHTTPRequestHandler):
         path = self._path()
         if not token_ok(self.headers):
             self._unauthorized()
+            return
+        if path == "/v1/chat/completions":
+            # Model router for the bots (2026-12-05): the gateway's
+            # orchestrator calls this as its primary provider. Auth is the
+            # bridge token (the gateway sends it as its provider apiKey).
+            self._handle_model_router()
             return
         if path == "/api/chat":
             payload = self._read_json()
@@ -4931,6 +5098,12 @@ class Handler(BaseHTTPRequestHandler):
             model_id = str(payload.get("model") or "").strip()
             result = set_local_model(model_id)
             self._send_json(result)
+        elif path == "/api/set-line":
+            # The app reports its current line (local/openrouter) whenever
+            # the user switches lines (and at boot). The bots follow it.
+            payload = self._read_json() or {}
+            line = set_current_line(str(payload.get("line") or ""))
+            self._send_json({"ok": True, "line": line, **get_current_pick()})
         elif path == "/api/messages/delete":
             # Delete ONE message from the app's chat history (2026-12-03):
             # the app's delete button used to hide the bubble on the
