@@ -418,7 +418,7 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
 
       <div class="card">
         <h2>التوكن والموديلات</h2>
-        <div class="sub">كل موديلات OpenRouter — المجانية أولاً (الأقل استخداماً أولاً)، والمدفوعة بتستهلك من رصيدك لما تشتغل؛ التبديل التلقائي بيجرّب المدفوعة بس لو المجانية خلصت</div>
+        <div class="sub" id="srv-models-sub">كل موديلات OpenRouter — المجانية أولاً (الأقل استخداماً أولاً)، والمدفوعة بتستهلك من رصيدك لما تشتغل؛ التبديل التلقائي بيجرّب المدفوعة بس لو المجانية خلصت</div>
         <div id="account-box" class="mt12"></div>
         <div id="model-summary" class="muted"></div>
         <div class="btn-row mt12">
@@ -683,7 +683,7 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
         الإعدادات <span class="chev">‹</span>
       </button>
     </nav>
-    <div class="drawer-foot">الإصدار 1.3.16 • التحكم هنا داخلي فقط — لا يظهر للعلن</div>
+    <div class="drawer-foot">الإصدار 1.3.17 • التحكم هنا داخلي فقط — لا يظهر للعلن</div>
   </aside>
 
   <div class="sheet-back" id="sheet-back">
@@ -1184,6 +1184,17 @@ function markLineUI() {
   if (hint) hint.textContent = currentLine === "local"
     ? "شات محلي — الموديلات المحلية على السيرفر (Hermes + Ollama)"
     : "الفريق شغال — اكتب وأي رسالة بتوصل للفريق";
+  // Server screen: the models card + its buttons must follow the line, so
+  // the button always opens THIS line's list (local: 14 local models only;
+  // OpenRouter: 472 OpenRouter models only) -- never the other line's.
+  const isLocal = currentLine === "local";
+  const sub = $("#srv-models-sub");
+  if (sub) sub.textContent = isLocal
+    ? "الموديلات المحلية على السيرفر — Hermes فوق و Ollama تحتهم، والقائمة بتتحدث لوحدها: أي موديل جديد بينزل بيظهر تحت اللي موجودين أوتوماتيكياً. الخط المحلي عمره ما بيلمس OpenRouter أو الفريق."
+    : "كل موديلات OpenRouter — المجانية أولاً (الأقل استخداماً أولاً)، والمدفوعة بتستهلك من رصيدك لما تشتغل؛ التبديل التلقائي بيجرّب المدفوعة بس لو المجانية خلصت";
+  const bm = $("#btn-models"); if (bm) bm.textContent = isLocal ? "الموديلات المحلية" : "كل الموديلات";
+  const bo2 = $("#btn-oc-models"); if (bo2) bo2.textContent = isLocal ? "🔍 الموديلات المحلية" : "🔍 كل الموديلات";
+  renderModelSummary();
 }
 function setLine(line) {
   if (line !== "local" && line !== "openrouter") return;
@@ -1217,7 +1228,7 @@ function renderLocalModelsSheet() {
       b.disabled = true; b.textContent = "بيبدّل…";
       try {
         const d = await api("/api/local-model", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ model: id }) });
-        if (d && d.ok) { toast("اتبدّل للموديل المحلي ✅"); await loadLocalModels(); openLocalModels(); }
+        if (d && d.ok) { toast("اتبدّل للموديل المحلي ✅"); await loadLocalModels(); renderModelSummary(); openLocalModels(); }
         else toast("تعذّر التبديل — الموديل لسه بيتحمّل؟");
       } catch (e) { toast("تعذّر التبديل — جرّب تاني"); }
     });
@@ -2034,12 +2045,26 @@ function renderModelRows() {
   if (cnt) cnt.textContent = q ? `${free.length + paid.length} من ${sheetFree.length + sheetPaid.length} موديل` : "";
 }
 function renderModelSummary() {
+  const el = $("#model-summary");
+  if (!el) return;
+  // The summary follows the current line, like the models button: on local
+  // it counts the local models, on OpenRouter it counts the OpenRouter ones.
+  if (currentLine === "local") {
+    if (!localModels || !localModels.length) {
+      el.textContent = "جارٍ تحميل الموديلات المحلية…";
+      loadLocalModels().then(() => renderModelSummary()).catch(() => {});
+      return;
+    }
+    el.textContent = `${localModels.length} موديل محلي — الحالي: ${currentLocalModel ? currentLocalModel.name : "—"}`;
+    return;
+  }
   const list = (fullModels && fullModels.length) ? fullModels : models;
   const free = list.filter((m) => String(m.id).endsWith(":free"));
-  const el = $("#model-summary");
-  el.textContent = free.length
-    ? `${free.length} نموذج مجاني من ${list.length} موديل — الحالي: ${currentPrimary ? currentPrimary.split("/").pop() : "—"}`
-    : "تعذّر تحميل قائمة الموديلات";
+  if (!free.length) {
+    el.textContent = lastUsageAt ? "تعذّر تحميل قائمة الموديلات" : "جارٍ تحميل موديلات OpenRouter…";
+    return;
+  }
+  el.textContent = `${free.length} نموذج مجاني من ${list.length} موديل — الحالي: ${currentPrimary ? currentPrimary.split("/").pop() : "—"}`;
 }
 function openSheet(title, bodyHtml) {
   $("#sheet-title").textContent = title;
@@ -2745,11 +2770,11 @@ $("#file-input").addEventListener("change", async (e) => {
   }
   catch (err) { toast("تعذّر رفع الملف: " + err.message); }
 });
-$("#btn-model").addEventListener("click", () => { openModelPicker(); });
+$("#btn-model").addEventListener("click", openModelPicker);
 $("#btn-line-local").addEventListener("click", () => { setLine("local"); });
 $("#btn-line-or").addEventListener("click", () => { setLine("openrouter"); });
 $("#btn-line-toggle").addEventListener("click", () => { setLine(currentLine === "local" ? "openrouter" : "local"); });
-$("#btn-models").addEventListener("click", () => { loadUsage().then(openModels); });
+$("#btn-models").addEventListener("click", openModelPicker);
 $("#btn-autoswitch").addEventListener("click", activateAutoSwitch);
 $("#btn-qr").addEventListener("click", startQr);
 $("#btn-restart").addEventListener("click", () => serverCmd("restart"));
@@ -2792,7 +2817,7 @@ $("#btn-oc-stop-px").addEventListener("click", () => vmComponentCmd("stop-proxy"
 $("#btn-oc-start-px").addEventListener("click", () => vmComponentCmd("start-proxy"));
 $("#btn-oc-restart-br").addEventListener("click", () => vmComponentCmd("restart-bridge", "إعادة تشغيل الجسر هتقطع اتصال التطبيق ~30 ثانية وبعدها هيرجع لوحده. متأكد؟"));
 $("#btn-oc-restart-tn").addEventListener("click", () => vmComponentCmd("restart-tunnel", "إعادة تشغيل النفق هتغيّر عنوان السيرفر — التطبيق هيعيد الاتصال لوحده خلال دقائق. متأكد؟"));
-$("#btn-oc-models").addEventListener("click", () => { loadUsage().then(openModels); });
+$("#btn-oc-models").addEventListener("click", openModelPicker);
 $("#btn-oc-autoswitch").addEventListener("click", activateAutoSwitch);
 $("#btn-oc-health").addEventListener("click", checkHealthNow);
 $("#btn-oc-logs").addEventListener("click", () => { switchTab("control"); setTimeout(() => { const el = $("#log-box"); if (el) el.scrollIntoView({ behavior: "smooth", block: "start" }); }, 100); });
