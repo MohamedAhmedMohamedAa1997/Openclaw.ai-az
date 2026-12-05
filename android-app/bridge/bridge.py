@@ -18,6 +18,8 @@ What it serves:
   POST /api/upload       multipart file -> stored, recorded as a chat message
   GET  /api/file/<id>    download/stream an attachment (Range supported)
   POST /api/bot-image    {prompt} -> Pollinations image saved as bot message
+  POST /api/analyze      multipart file -> analyze.py JSON (txt/pdf/docx/
+                         image OCR+vision/audio/video transcript/APK)
   GET  /api/qr/status    WhatsApp link state (running / linked / QR age)
   POST /api/qr/start     start a fresh WhatsApp QR run (executor protocol)
   GET  /api/qr/image     latest whatsapp-qr.png
@@ -128,6 +130,31 @@ USAGE_FILE = DATA / "usage.json"
 # the bridge keeps its own copy here; never logged, never served).
 APP_KEY_FILE = DATA / "openrouter_app_key.txt"
 UI_FILE = BASE / "ui.html"
+
+# ---- Shared media generation (voice/image/video, 2026-12-05) ------------
+# One module shared by BOTH bridges: /root/workspace/media/media.py
+# (canonical local copy: workspace/media/media.py). Edge TTS ar-EG voices
+# (NOT Achird/Charon — Gemini-only, key not on the VPS), Pollinations
+# images, ffmpeg slideshow video. Stdlib + node-edge-tts + ffmpeg only.
+# The import is best-effort: a bridge without the module still starts,
+# and the media routes answer "media-unavailable" instead of crashing.
+MEDIA_DIR = DATA / "media"
+try:
+    sys.path.insert(0, "/root/workspace/media")
+    import media as media_gen
+except Exception:  # noqa: BLE001 - media routes check media_gen is None
+    media_gen = None
+
+# ---- Shared file analysis (2026-12-05) ----------------------------------
+# POST /api/analyze: multipart file -> /root/workspace/analyze/analyze.py
+# -> its JSON result. Same script on BOTH bridges (VPS path); the script
+# always prints exactly one JSON object on stdout (ok true/false) and
+# enforces its own caps (audio/video max 120 s, text truncated at
+# 12000 chars). The bridge adds a 25 MB upload cap.
+ANALYZE_SCRIPT = Path("/root/workspace/analyze/analyze.py")
+ANALYZE_DIR = DATA / "analyze"
+MAX_ANALYZE_BYTES = 25 * 1024 * 1024  # 25 MB upload cap
+ANALYZE_TIMEOUT_SEC = 270  # the app allows 300 s; the bridge answers first
 
 OPENCLAW = HOME / "workspace" / "custom-connectors" / "custom.openclaw"
 BIN = OPENCLAW / "bin"
@@ -4896,6 +4923,8 @@ class Handler(BaseHTTPRequestHandler):
         elif path.startswith("/api/file/"):
             file_id = unquote(path[len("/api/file/"):]).split("/")[0]
             self._serve_file(file_id)
+        elif path.startswith("/api/media/file/"):
+            self._serve_media_file(path[len("/api/media/file/"):])
         else:
             self._send_json({"ok": False, "error": "not-found"}, status=404)
 
@@ -5408,8 +5437,203 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "message": result})
             else:
                 self._send_json({"ok": False, "error": result}, status=502)
+        elif path == "/api/media/voice":
+            self._handle_media_voice()
+        elif path == "/api/media/image":
+            self._handle_media_image()
+        elif path == "/api/media/video":
+            self._handle_media_video()
+        elif path == "/api/analyze":
+            self._handle_analyze()
         else:
             self._send_json({"ok": False, "error": "not-found"}, status=404)
+
+
+    # -- shared media generation (voice/image/video) ----------------------
+    # POST /api/media/voice|image|video + GET /api/media/file/<name>.
+    # All token-authenticated (token_ok already passed in both routers).
+    # Generation runs synchronously in this request thread; the server is
+    # a ThreadingHTTPServer, so a slow media call never blocks chat.
+    def _media_unavailable(self):
+        self._send_json({"ok": False, "error": "media-unavailable"}, status=503)
+
+    def _handle_media_voice(self):
+        if media_gen is None:
+            self._media_unavailable()
+            return
+        payload = self._read_json()
+        text = str((payload or {}).get("text", "")).strip()
+        if not text:
+            self._send_json({"ok": False, "error": "empty-text"}, status=400)
+            return
+        voice = str((payload or {}).get("voice", "") or "male")
+        try:
+            res = media_gen.generate_voice(text, voice=voice, outdir=MEDIA_DIR)
+        except media_gen.MediaError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=502)
+            return
+        self._send_json({"ok": True, "url": f"/api/media/file/{res['file']}",
+                         "file": res["file"], "voice": res["voice"],
+                         "duration_sec": res["duration_sec"]})
+
+    def _handle_media_image(self):
+        if media_gen is None:
+            self._media_unavailable()
+            return
+        payload = self._read_json()
+        prompt = str((payload or {}).get("prompt", "")).strip()
+        if not prompt:
+            self._send_json({"ok": False, "error": "empty-prompt"}, status=400)
+            return
+        try:
+            res = media_gen.generate_image(prompt, outdir=MEDIA_DIR)
+        except media_gen.MediaError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=502)
+            return
+        self._send_json({"ok": True, "url": f"/api/media/file/{res['file']}",
+                         "file": res["file"]})
+
+    def _handle_media_video(self):
+        if media_gen is None:
+            self._media_unavailable()
+            return
+        payload = self._read_json()
+        text = str((payload or {}).get("text", "")).strip()
+        if not text:
+            self._send_json({"ok": False, "error": "empty-text"}, status=400)
+            return
+        image_prompt = str((payload or {}).get("image_prompt", "") or "").strip()
+        voice = str((payload or {}).get("voice", "") or "male")
+        try:
+            res = media_gen.generate_video(text, image_prompt=image_prompt or None,
+                                           voice=voice, outdir=MEDIA_DIR)
+        except media_gen.MediaError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=502)
+            return
+        self._send_json({"ok": True, "url": f"/api/media/file/{res['file']}",
+                         "file": res["file"], "voice": res["voice"],
+                         "duration_sec": res["duration_sec"],
+                         "image_file": res["image_file"],
+                         "audio_file": res["audio_file"]})
+
+    def _serve_media_file(self, name):
+        """Token-authenticated media download. The name is a bare file
+        name (no slashes, no ..) resolved strictly inside MEDIA_DIR."""
+        name = unquote(name).split("/")[0].split("\\")[0]
+        if not name or name in (".", "..") or not (
+            name.endswith((".mp3", ".jpg", ".jpeg", ".png", ".webp", ".mp4"))
+        ):
+            self._send_json({"ok": False, "error": "not-found"}, status=404)
+            return
+        try:
+            target = (MEDIA_DIR / name).resolve()
+            base = MEDIA_DIR.resolve()
+        except Exception:
+            self._send_json({"ok": False, "error": "not-found"}, status=404)
+            return
+        if not str(target).startswith(str(base)) or not target.is_file():
+            self._send_json({"ok": False, "error": "not-found"}, status=404)
+            return
+        try:
+            body = target.read_bytes()
+        except Exception:
+            self._send_json({"ok": False, "error": "not-found"}, status=404)
+            return
+        mime = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _handle_analyze(self):
+        """POST /api/analyze: multipart file -> analyze.py JSON result.
+
+        Token-authenticated (token_ok already passed in _route_post).
+        Upload cap 25 MB; the audio/video 120 s cap is enforced by
+        analyze.py itself (exit 2). Runs synchronously in this request
+        thread; the server is a ThreadingHTTPServer, so a slow analysis
+        never blocks chat. Errors are JSON, never stack traces; the
+        temp file is always removed afterwards.
+        """
+        ctype = self.headers.get("Content-Type") or ""
+        if "multipart/form-data" not in ctype:
+            self._send_json({"ok": False, "error": "multipart-required"}, status=400)
+            return
+        m = re.search(r"boundary=([^;]+)", ctype)
+        if not m:
+            self._send_json({"ok": False, "error": "no-boundary"}, status=400)
+            return
+        boundary = m.group(1).strip().strip('"').encode()
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except Exception:
+            self._send_json({"ok": False, "error": "bad-length"}, status=400)
+            return
+        if length <= 0 or length > MAX_ANALYZE_BYTES:
+            self._send_json({"ok": False, "error": "file-too-large"}, status=413)
+            return
+        ANALYZE_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            fields, meta = parse_multipart_stream(
+                self.rfile, length, boundary, ANALYZE_DIR)
+        except ValueError as exc:
+            # Parse may have consumed part of the body -- do not drain,
+            # drop the connection instead of risking a desync/block.
+            self.close_connection = True
+            self._send_json({"ok": False, "error": "bad-upload",
+                            "detail": str(exc)}, status=400)
+            return
+        self._body_consumed = True
+        if not meta:
+            self._send_json({"ok": False, "error": "no-file"}, status=400)
+            return
+        tmp_path = ANALYZE_DIR / f"{meta['id']}_{meta['name']}"
+        try:
+            env = dict(os.environ)
+            app_key = get_app_key()
+            if app_key:
+                # Image vision inside analyze.py needs the OpenRouter key;
+                # without it the result degrades to OCR-only.
+                env["OPENROUTER_API_KEY"] = app_key
+            proc = subprocess.run(
+                [str(ANALYZE_SCRIPT), str(tmp_path)],
+                capture_output=True, text=True,
+                timeout=ANALYZE_TIMEOUT_SEC, env=env)
+            try:
+                result = json.loads(proc.stdout)
+            except Exception:
+                result = None
+            if not isinstance(result, dict):
+                self._send_json({"ok": False, "error": "analyze-failed"},
+                                status=502)
+                return
+            if not result.get("ok"):
+                # analyze.py error JSON: {"ok": false, "error": ..., "code": N}
+                # code 1 = usage/unknown type, 2 = file problem (400s);
+                # code 3 = tool failure (502). Its message is user-facing.
+                code = result.get("code")
+                status = 400 if code in (1, 2) else 502
+                self._send_json({"ok": False,
+                                 "error": str(result.get("error") or "analyze-failed")},
+                                status=status)
+                return
+            self._send_json({"ok": True, "analysis": result,
+                             "file": {"name": meta["name"],
+                                      "mime": meta["mime"],
+                                      "size": meta["size"]}})
+        except subprocess.TimeoutExpired:
+            self._send_json({"ok": False, "error": "analyze-timeout"},
+                            status=504)
+        except Exception:
+            self._send_json({"ok": False, "error": "analyze-failed"},
+                            status=502)
+        finally:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
 
     # -- desktop: noVNC static files + WebSocket proxy --------------------
     def _serve_desktop(self):

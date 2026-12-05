@@ -170,6 +170,13 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
 .mention-list .mi.sel{background:var(--accent-soft)}
 .mention-list .mi .mid{color:var(--accent);font-weight:700;direction:ltr;unicode-bidi:plaintext}
 .mention-list .mi .mname{color:var(--muted)}
+/* media menu (2026-12-05): voice / image / video / analyze, same popup
+   pattern as .mention-list, anchored to the composer box. */
+.media-menu{position:absolute;bottom:calc(100% + 6px);inset-inline-start:0;min-width:230px;background:var(--panel);border:1px solid var(--border);border-radius:12px;box-shadow:var(--shadow-lg);z-index:40;overflow:hidden}
+.media-menu .mm-item{display:flex;align-items:center;gap:10px;width:100%;padding:11px 14px;background:none;border:0;font-size:15px;text-align:start;cursor:pointer}
+.media-menu .mm-item:active{background:var(--panel2)}
+.media-menu .mm-item .mm-ic{font-size:18px}
+.media-menu .mm-item small{color:var(--muted);font-size:12px}
 .composer textarea{flex:1;border:0;outline:0;background:none;resize:none;max-height:120px;padding:8px 2px;line-height:1.45}
 .composer textarea::placeholder{color:var(--muted)}
 /* mic: tap-to-toggle voice notes, WhatsApp-style */
@@ -389,6 +396,15 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
           <button class="attach-btn" id="btn-attach" title="إرفاق" aria-label="إرفاق">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
           </button>
+          <button class="attach-btn" id="btn-media" title="وسائط — صوت / صورة / فيديو / تحليل ملف" aria-label="وسائط">
+            <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l1.9 6.1L20 10l-6.1 1.9L12 18l-1.9-6.1L4 10l6.1-1.9L12 2zm7 11l.9 2.6 2.6.9-2.6.9L19 20l-.9-2.6-2.6-.9 2.6-.9L19 13z"/></svg>
+          </button>
+          <div class="media-menu" id="media-menu" style="display:none">
+            <button class="mm-item" data-media="voice"><span class="mm-ic">🎙️</span><span>رسالة صوتية<small> — حوّل نص لصوت</small></span></button>
+            <button class="mm-item" data-media="image"><span class="mm-ic">🖼️</span><span>صورة<small> — ولّد صورة من وصف</small></span></button>
+            <button class="mm-item" data-media="video"><span class="mm-ic">🎬</span><span>فيديو<small> — فيديو قصير بصوت وصورة</small></span></button>
+            <button class="mm-item" data-media="analyze"><span class="mm-ic">📄</span><span>تحليل ملف<small> — ارفع ملف وحلّله</small></span></button>
+          </div>
         </div>
         <button class="rec-pause-btn" id="btn-rec-pause" style="display:none" title="إيقاف مؤقت" aria-label="إيقاف مؤقت / استئناف">⏸</button>
         <button class="mic-btn" id="btn-mic" title="اضغط للتسجيل — واضغط مرة ثانية للإيقاف" aria-label="تسجيل رسالة صوتية — اضغط للبدء واضغط مرة ثانية للإيقاف">
@@ -399,6 +415,7 @@ main{flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative
           <svg viewBox="0 0 24 24" fill="currentColor"><path d="M3.4 20.4 21.5 12 3.4 3.6l-.01 6.53L14 12 3.39 13.87l.01 6.53z"/></svg>
         </button>
         <input type="file" id="file-input" hidden>
+        <input type="file" id="file-input-analyze" hidden>
       </div>
     </section>
 
@@ -782,7 +799,7 @@ async function api(path, opts = {}) {
       if (res.status === 401) { showGate(); throw new Error("unauthorized"); }
       const data = await res.json().catch(() => ({}));
       if (res.ok) return data;
-      if ([502, 503, 504].includes(res.status) && attempt < 2) {
+      if ([502, 503, 504].includes(res.status) && attempt < 2 && !opts.noRetry) {
         await new Promise(r => setTimeout(r, 1500 * (attempt + 1)));
         continue;
       }
@@ -793,7 +810,9 @@ async function api(path, opts = {}) {
       // turn: the caller asked for no retry on timeout.
       if (e.name === "AbortError" && opts.noRetryOnTimeout) throw e;
       lastErr = e;
-      if (attempt < 2) {
+      // noRetry (media / analyze): one attempt only — a retry would
+      // re-run a generation or an analysis that may already have run.
+      if (attempt < 2 && !opts.noRetry) {
         await new Promise(r => setTimeout(r, 1500 * (attempt + 1)));
         continue;
       }
@@ -1298,6 +1317,7 @@ async function loadMessages() {
     const d = await api(line === "local" ? "/api/messages-local" : "/api/messages");
     if (line !== currentLine) return; // switched lines while fetching — never render the old line's list
     renderMessages(d.messages || []);
+    renderLocalMedia();
     hideSrvDown();
     if (!firstLoadScrolled) { firstLoadScrolled = true; scrollChatToBottom(); }
   }
@@ -1317,6 +1337,7 @@ async function clearChatDisplay() {
   if (!last || !last.ts) return;
   if (!window.confirm("امسح الدردشة الظاهرة نهائيًا من سجل التطبيق؟\nمش هترجع تاني لما تفتح التطبيق.")) return;
   clearedBeforeTs = last.ts;
+  clearLocalMedia();
   try { localStorage.setItem("museclaw-cleared-before-ts", clearedBeforeTs); } catch (e) {}
   renderMessages(lastRenderedList);
   try {
@@ -1333,6 +1354,9 @@ async function clearChatDisplay() {
 async function hideMessage(m) {
   const key = msgKey(m);
   if (!window.confirm("امسح الرسالة دي نهائيًا من سجل التطبيق؟\nمش هترجع تاني لما تفتح التطبيق.")) return;
+  // Local media/analysis messages live only in localStorage, not on the
+  // server — delete them locally instead of calling the server.
+  if (key && key.indexOf("local-") === 0) { removeLocalMedia(key); return; }
   hiddenMsgKeys.add(key);
   try { localStorage.setItem("museclaw-hidden-msgs", JSON.stringify([...hiddenMsgKeys].slice(-500))); } catch (e) {}
   renderMessages(lastRenderedList);
@@ -1410,6 +1434,134 @@ function autoGrow() {
   const t = $("#input");
   t.style.height = "auto";
   t.style.height = Math.min(t.scrollHeight, 120) + "px";
+}
+
+/* ---------- media generation + file analysis (2026-12-05) ---------- */
+/* Voice / image / video via /api/media/* and file analysis via
+   /api/analyze. Results render as assistant messages in the chat.
+   The bridge stores no message for them, so they are kept in
+   localStorage and re-appended after every renderMessages — they
+   survive polls, rebuilds and app restarts on this device. */
+const LOCAL_MEDIA_KEY = "museclaw-media-msgs";
+const MEDIA_MAX_KEEP = 50;
+function loadLocalMedia() {
+  try { return JSON.parse(localStorage.getItem(LOCAL_MEDIA_KEY) || "[]"); }
+  catch (e) { return []; }
+}
+function saveLocalMedia(list) {
+  try { localStorage.setItem(LOCAL_MEDIA_KEY, JSON.stringify(list.slice(-MEDIA_MAX_KEEP))); } catch (e) {}
+}
+function showLocalMsg(m) {
+  if (!m.id) m.id = "local-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
+  if (!m.ts) m.ts = new Date().toISOString();
+  if (!m.role) m.role = "assistant";
+  const list = loadLocalMedia();
+  list.push(m); saveLocalMedia(list);
+  const box = $("#messages");
+  if (box) {
+    const empty = box.querySelector(".empty"); if (empty) empty.remove();
+    if (!box.querySelector('.msg[data-mid="' + m.id + '"]')) box.appendChild(makeMsgEl(m, true));
+    box.scrollTop = box.scrollHeight;
+  }
+  return m;
+}
+function renderLocalMedia() {
+  const box = $("#messages"); if (!box) return;
+  for (const m of loadLocalMedia()) {
+    if (!box.querySelector('.msg[data-mid="' + (m.id || "") + '"]')) {
+      const empty = box.querySelector(".empty"); if (empty) empty.remove();
+      box.appendChild(makeMsgEl(m, false));
+    }
+  }
+}
+function removeLocalMedia(key) {
+  saveLocalMedia(loadLocalMedia().filter((m) => m.id !== key));
+  const el = document.querySelector('.msg[data-mid="' + key + '"]');
+  if (el) el.remove();
+}
+function clearLocalMedia() { saveLocalMedia([]); }
+function closeMediaMenu() { const mm = $("#media-menu"); if (mm) mm.style.display = "none"; }
+function mediaVoicePick() {
+  return window.confirm("صوت نسائي؟\nموافق = صوت نسائي، إلغاء = صوت رجالي") ? "female" : "male";
+}
+async function requestMedia(kind) {
+  closeMediaMenu();
+  let text = "";
+  if (kind === "voice") text = window.prompt("اكتب النص اللي عايز تحوّله لرسالة صوتية (حد أقصى ٥٠٠ حرف):");
+  else if (kind === "image") text = window.prompt("اوصف الصورة اللي عايزها:");
+  else text = window.prompt("اكتب النص اللي عايز الفيديو يحكيه (حد أقصى ٦٠ ثانية):");
+  if (!text || !text.trim()) return;
+  text = text.trim();
+  const voice = (kind === "voice" || kind === "video") ? mediaVoicePick() : undefined;
+  let path = "", body = {};
+  if (kind === "voice") { path = "/api/media/voice"; body = { text, voice }; }
+  else if (kind === "image") { path = "/api/media/image"; body = { prompt: text }; }
+  else {
+    path = "/api/media/video";
+    const imgPrompt = window.prompt("اوصف صورة الفيديو (اختياري — سيبه فاضي وهنختار صورة مناسبة للنص):") || "";
+    body = { text, voice, image_prompt: imgPrompt.trim() || undefined };
+  }
+  typingOn();
+  try {
+    const timeout = kind === "video" ? 300000 : 180000;
+    const d = await api(path, { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body), timeout, noRetry: true, noRetryOnTimeout: true });
+    if (!d || !d.url) throw new Error((d && d.error) || "no-url");
+    const mime = kind === "voice" ? "audio/mpeg" : kind === "image" ? "image/jpeg" : "video/mp4";
+    const caption = (kind === "voice" ? "🎙️ رسالة صوتية: " : kind === "image" ? "🖼️ صورة: " : "🎬 فيديو: ") + (text.length > 200 ? text.slice(0, 200) + "…" : text);
+    showLocalMsg({ kind: "file", file: { url: d.url, name: d.file || (kind === "voice" ? "رسالة صوتية" : kind === "image" ? "صورة" : "فيديو"), mime, size: null, voice_note: kind === "voice" }, text: caption });
+  } catch (e) {
+    toast("تعذّر توليد " + (kind === "voice" ? "الرسالة الصوتية" : kind === "image" ? "الصورة" : "الفيديو") + " — جرّب تاني");
+  } finally {
+    typingOff();
+  }
+}
+function formatAnalysis(a, fname) {
+  // Short Arabic summary of the analyze.py JSON for the chat bubble.
+  const lines = ["📄 تحليل: " + fname];
+  const kind = a.kind || "?";
+  if (kind === "text" || kind === "document") {
+    lines.push("نوع الملف: نص" + (a.chars != null ? " (" + a.chars + " حرف)" : ""));
+    if (a.text) lines.push(a.text.length > 900 ? a.text.slice(0, 900) + "…" : a.text);
+  } else if (kind === "image") {
+    lines.push("نوع الملف: صورة" + (a.width ? " (" + a.width + "×" + a.height + ")" : ""));
+    if (a.ocr_text) lines.push("النص اللي في الصورة:\n" + (a.ocr_text.length > 500 ? a.ocr_text.slice(0, 500) + "…" : a.ocr_text));
+    if (a.vision && a.vision.available && a.vision.description) lines.push("وصف الصورة:\n" + (a.vision.description.length > 800 ? a.vision.description.slice(0, 800) + "…" : a.vision.description));
+    else if (a.vision) lines.push("وصف الصورة: مش متاح (" + (a.vision.reason || "") + ")");
+  } else if (kind === "audio" || kind === "video") {
+    lines.push("نوع الملف: " + (kind === "audio" ? "صوت" : "فيديو") + (a.duration_sec != null ? " (" + Math.round(a.duration_sec) + " ثانية)" : ""));
+    if (a.language || a.detected_language) lines.push("اللغة: " + (a.language || a.detected_language));
+    if (a.transcript) lines.push("النص:\n" + (a.transcript.length > 900 ? a.transcript.slice(0, 900) + "…" : a.transcript));
+    if (a.ocr_text) lines.push("نص ظاهر في الفيديو:\n" + (a.ocr_text.length > 500 ? a.ocr_text.slice(0, 500) + "…" : a.ocr_text));
+    if (a.key_frames && a.key_frames.length) {
+      const kf = a.key_frames.map((f) => (f.ocr_text || "").trim()).filter(Boolean).join(" / ");
+      if (kf) lines.push("نص ظاهر في الفيديو:\n" + (kf.length > 500 ? kf.slice(0, 500) + "…" : kf));
+    }
+  } else if (kind === "apk") {
+    lines.push("نوع الملف: تطبيق أندرويد (APK)");
+    if (a.package) lines.push("الحزمة: " + a.package);
+    if (a.app_name) lines.push("اسم التطبيق: " + a.app_name);
+    if (a.version_name) lines.push("الإصدار: " + a.version_name + (a.version_code != null ? " (" + a.version_code + ")" : ""));
+    if (a.permissions) lines.push("الأذونات: " + a.permissions.length + " إذن");
+  } else {
+    lines.push(JSON.stringify(a).slice(0, 1200));
+  }
+  return lines.join("\n");
+}
+async function analyzePickedFile(file) {
+  if (!file) return;
+  if (file.size > 25 * 1024 * 1024) { toast("الملف أكبر من ٢٥ ميجا — مش هينفع يتحلل"); return; }
+  const fd = new FormData();
+  fd.append("file", file);
+  typingOn();
+  try {
+    const d = await api("/api/analyze", { method: "POST", body: fd, timeout: 300000, noRetry: true, noRetryOnTimeout: true });
+    if (!d || !d.ok || !d.analysis) throw new Error((d && d.error) || "analyze-failed");
+    showLocalMsg({ text: formatAnalysis(d.analysis, file.name) });
+  } catch (e) {
+    toast("تعذّر تحليل الملف — " + (e && e.message ? e.message : "جرّب تاني"));
+  } finally {
+    typingOff();
+  }
 }
 
 /* ---------- upload ---------- */
@@ -2857,6 +3009,28 @@ $("#btn-oc-health").addEventListener("click", checkHealthNow);
 $("#btn-oc-logs").addEventListener("click", () => { switchTab("control"); setTimeout(() => { const el = $("#log-box"); if (el) el.scrollIntoView({ behavior: "smooth", block: "start" }); }, 100); });
 $("#sheet-close").addEventListener("click", closeSheet);
 $("#sheet-back").addEventListener("click", (e) => { if (e.target.id === "sheet-back") closeSheet(); });
+$("#btn-media").addEventListener("click", (e) => {
+  e.stopPropagation();
+  const mm = $("#media-menu");
+  if (!mm) return;
+  mm.style.display = mm.style.display === "none" ? "block" : "none";
+});
+document.addEventListener("click", (e) => {
+  const mm = $("#media-menu");
+  if (mm && mm.style.display !== "none" && !e.target.closest("#media-menu") && !e.target.closest("#btn-media")) closeMediaMenu();
+});
+document.querySelectorAll("#media-menu .mm-item").forEach((el) => {
+  el.addEventListener("click", () => {
+    const kind = el.dataset.media;
+    if (kind === "analyze") { closeMediaMenu(); $("#file-input-analyze").click(); }
+    else requestMedia(kind);
+  });
+});
+$("#file-input-analyze").addEventListener("change", (e) => {
+  const f = e.target.files && e.target.files[0];
+  e.target.value = "";
+  if (f) analyzePickedFile(f);
+});
 $("#btn-image").addEventListener("click", () => {
   const prompt = window.prompt("اوصف الصورة اللي عايز Muse-Claw يبعتها:");
   if (!prompt || !prompt.trim()) return;
